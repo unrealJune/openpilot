@@ -8,3 +8,5 @@ if arch != "Darwin":
 
   if GetOption('extras'):
     env.Program('tests/test_pandad_canprotocol', ['tests/test_pandad_canprotocol.cc'], LIBS=[panda] + libs)
+    # Header-only xcpd -> pandad datagram decoder; no cereal/panda link needed.
+    env.Program('tests/test_xcp_tx_parse', ['tests/test_xcp_tx_parse.cc'])

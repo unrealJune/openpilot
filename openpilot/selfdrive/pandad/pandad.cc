@@ -1,12 +1,21 @@
 #include "selfdrive/pandad/pandad.h"
+#include "selfdrive/pandad/xcp_tx_channel.h"
 
 #include <array>
 #include <bitset>
 #include <cassert>
 #include <cerrno>
+#include <cinttypes>
+#include <cstring>
 #include <memory>
 #include <thread>
 #include <utility>
+
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "openpilot/cereal/gen/cpp/car.capnp.h"
 #include "openpilot/cereal/messaging/messaging.h"
@@ -84,6 +93,69 @@ void can_send_thread(Panda *panda, bool fake_send) {
       LOGE("sendcan too old to send: %" PRIu64 ", %" PRIu64, nanos_since_boot(), event.getLogMonoTime());
     }
   }
+}
+
+// Receives xcpd's XCP request frames on a local datagram socket (see xcp_tx_channel.h) and sends each
+// one to the panda immediately, like the sendcan thread does. Any socket failure only disables XCP TX.
+// Panda safety still decides whether a frame reaches the bus: only the read-only XCP carve-out in
+// the Honda Bosch safety mode passes.
+void xcp_can_send_thread(Panda *panda, bool fake_send) {
+  util::set_thread_name("pandad_xcp_send");
+  const char *path = xcp_tx_default_path();
+  sockaddr_un addr = {};
+  addr.sun_family = AF_UNIX;
+  if (strlen(path) >= sizeof(addr.sun_path)) {
+    LOGE("xcp tx: socket path too long: %s", path);
+    return;
+  }
+  strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+
+  unlink(path);
+  int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+  if (fd < 0) {
+    LOGE("xcp tx: socket() failed: %s", strerror(errno));
+    return;
+  }
+  if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+    LOGE("xcp tx: bind(%s) failed: %s", path, strerror(errno));
+    close(fd);
+    return;
+  }
+  chmod(path, 0666);
+  timeval tv = {0, 100000};  // 100 ms, so do_exit is checked like the sendcan thread's 100 ms timeout
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+  uint64_t rejected = 0, last_reject_log_ns = 0;
+  uint8_t buf[64];
+  while (!do_exit) {
+    const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+    if (n < 0) {
+      continue;  // timeout or EINTR
+    }
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);  // xcpd stamps with time.monotonic_ns(), not BOOTTIME
+    const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
+    XcpTxFrame frame;
+    if (!parse_xcp_tx(buf, static_cast<size_t>(n), now, &frame)) {
+      rejected++;
+      if (now - last_reject_log_ns > 1000000000ULL) {
+        LOGE("xcp tx: rejected %" PRIu64 " datagrams (bad size/magic/address or stale)", rejected);
+        last_reject_log_ns = now;
+      }
+      continue;
+    }
+    if (fake_send) {
+      continue;
+    }
+    MessageBuilder msg;
+    auto list = msg.initEvent().initSendcan(1);
+    list[0].setAddress(frame.addr);
+    list[0].setDat(kj::arrayPtr(frame.data, frame.len));
+    list[0].setSrc(frame.bus);
+    panda->can_send(list.asReader());
+  }
+  close(fd);
+  unlink(path);
 }
 
 void can_recv(Panda *panda, PubMaster *pm) {
@@ -354,8 +426,9 @@ void pandad_run(Panda *panda) {
   const bool spoofing_started = getenv("STARTED") != nullptr;
   const bool fake_send = getenv("FAKESEND") != nullptr;
 
-  // Start helper thread for event-driven sendcan.
+  // Start helper threads for event-driven sendcan and the XCP datagram socket.
   std::thread send_thread(can_send_thread, panda, fake_send);
+  std::thread xcp_send_thread(xcp_can_send_thread, panda, fake_send);
 
   RateKeeper rk("pandad", 100);
   SubMaster sm({"selfdriveState", "deviceState", "selfdriveStateSP"});
@@ -413,6 +486,7 @@ void pandad_run(Panda *panda) {
   }
 
   send_thread.join();
+  xcp_send_thread.join();
 }
 
 void pandad_main_thread(std::string serial) {

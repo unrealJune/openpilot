@@ -195,6 +195,8 @@ class Car:
     CS_SP = convert_to_capnp(CS_SP)
 
     # Update radar tracks from CAN
+    if hasattr(self.RI, 'v_ego'):
+      self.RI.v_ego = CS.vEgo  # the Honda Bosch-A object bank decoder bounds a reversing coast with it
     RD: structs.RadarDataT | None = self.RI.update(can_list)
 
     self.sm.update(0)

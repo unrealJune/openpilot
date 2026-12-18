@@ -285,7 +285,19 @@ def main() -> None:
   cloudlog.info("radard got CarParamsSP")
 
   # *** setup messaging
-  sm = messaging.SubMaster(['modelV2', 'carState', 'radarTracks'], poll='modelV2')
+  # Honda Bosch: optionally refine the object bank radar tracks with the radar's own speed, read over XCP by xcpd.
+  # XCP never creates a track.
+  xcp_refiner = None
+  from openpilot.sunnypilot.selfdrive.car.honda_xcp.gate import refine_enabled
+  if refine_enabled(Params(), CP, CP_SP):
+    from openpilot.sunnypilot.selfdrive.car.honda_xcp.track_refiner import XcpTrackRefiner
+    xcp_refiner = XcpTrackRefiner()
+    cloudlog.warning("radard: Honda XCP track refiner on")
+
+  # xcpRadar is optional input: without it the tracks pass through unrefined, so it never gates radarState validity
+  xcp_services = ['xcpRadar'] if xcp_refiner is not None else []
+  sm = messaging.SubMaster(['modelV2', 'carState', 'radarTracks'] + xcp_services, poll='modelV2',
+                           ignore_alive=xcp_services, ignore_avg_freq=xcp_services, ignore_valid=xcp_services)
   pm = messaging.PubMaster(['radarState'])
 
   RD = RadarD(CP, CP_SP, CP.radarDelay)
@@ -293,7 +305,10 @@ def main() -> None:
   while 1:
     sm.update()
 
-    RD.update(sm, sm['radarTracks'])
+    rr = sm['radarTracks']
+    if xcp_refiner is not None:
+      rr = xcp_refiner.update(sm, rr)
+    RD.update(sm, rr)
     RD.publish(pm)
 
 
