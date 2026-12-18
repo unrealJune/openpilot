@@ -555,7 +555,16 @@ struct XcpRadar @0xc2243c65e0340384 {
   }
 }
 
-struct CustomReserved12 @0x9ccdc8676701b412 {
+# Honda Bosch-A object bank: the radar's own STATUS per radarTracks point, from card to radard.
+# Only published when the object bank decoder is on (HondaBoschRadarTracks).
+struct HondaRadarPointStatus @0x9ccdc8676701b412 {
+  radarTracksMonoTime @0 :UInt64;   # logMonoTime of the radarTracks message these rows describe
+  radarPointStatus @1 :List(Row);
+
+  struct Row {
+    trackId @0 :Int32;
+    objectStatus @1 :UInt8;
+  }
 }
 
 struct CustomReserved13 @0xcd96dafb67a082d0 {

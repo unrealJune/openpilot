@@ -36,6 +36,7 @@ _services: dict[str, tuple] = {
   "radarState": (True, 20., 5),
   "narrowRoadEncodeIdx": (False, 20., 1),
   "radarTracks": (True, 20.),
+  "hondaRadarPointStatus": (True, 20.),  # Honda Bosch-A object bank track status, only published when HondaBoschRadarTracks is on
   "xcpRadar": (True, 20., None, QueueSize.MEDIUM),  # Honda Bosch XCP radar tracks, only published when HondaXcpRadar is on
   "sendcan": (True, 100., 139, QueueSize.MEDIUM),
   "logMessage": (True, 0., None, QueueSize.BIG),

@@ -192,13 +192,19 @@ def get_custom_yrel(CP: structs.CarParams, CP_SP: structs.CarParamsSP, lead_dict
 
 
 class RadarD:
-  def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParams, delay: float = 0.0):
+  def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParams, delay: float = 0.0, honda_bosch_a=None):
     self.CP = CP
     self.CP_SP = CP_SP
 
     self.current_time = 0.0
     self.tracks: dict[int, Track] = {}
-    self.kalman_params = KalmanParams(DT_MDL)
+    # Honda Bosch-A lead policy (HondaBoschLeadPolicy setting): owns the tracks and the lead selection when given
+    self.honda_bosch_a = honda_bosch_a
+    if self.honda_bosch_a is not None:
+      from opendbc.car.honda.bosch_a_radar import BOSCH_A_FREQ_HZ  # the measured sweep rate (14.35 Hz)
+      self.kalman_params = KalmanParams(1.0 / BOSCH_A_FREQ_HZ)
+    else:
+      self.kalman_params = KalmanParams(DT_MDL)
     self.lead_prob_filters = [FirstOrderFilter(0.0, 0.2, DT_MDL) for _ in range(2)]
 
     self.v_ego = 0.0
@@ -210,6 +216,10 @@ class RadarD:
 
     self.ready = False
 
+    # set by honda_radard()
+    self.xcp_refiner = None
+    self.optional_services: list[str] = []
+
   def update(self, sm: messaging.SubMaster, rr: car.RadarData):
     self.ready = sm.seen['modelV2']
 
@@ -218,24 +228,27 @@ class RadarD:
       self.v_ego_hist.append(self.v_ego)
       self.last_v_ego_frame = sm.recv_frame['carState']
 
-    ar_pts = {pt.trackId: [pt.dRel, pt.yRel, pt.vRel] for pt in rr.points}
+    if self.honda_bosch_a is not None:
+      self.honda_bosch_a.update_tracks(sm, rr, self)
+    else:
+      ar_pts = {pt.trackId: [pt.dRel, pt.yRel, pt.vRel] for pt in rr.points}
 
-    # *** remove missing points from meta data ***
-    for ids in list(self.tracks.keys()):
-      if ids not in ar_pts:
-        self.tracks.pop(ids, None)
+      # *** remove missing points from meta data ***
+      for ids in list(self.tracks.keys()):
+        if ids not in ar_pts:
+          self.tracks.pop(ids, None)
 
-    # *** compute the tracks ***
-    for ids in ar_pts:
-      rpt = ar_pts[ids]
+      # *** compute the tracks ***
+      for ids in ar_pts:
+        rpt = ar_pts[ids]
 
-      # align v_ego by a fixed time to align it with the radar measurement
-      v_lead = rpt[2] + self.v_ego_hist[0]
+        # align v_ego by a fixed time to align it with the radar measurement
+        v_lead = rpt[2] + self.v_ego_hist[0]
 
-      # create the track if it doesn't exist or it's a new track
-      if ids not in self.tracks:
-        self.tracks[ids] = Track(ids, v_lead, self.kalman_params)
-      self.tracks[ids].update(rpt[0], rpt[1], rpt[2], v_lead)
+        # create the track if it doesn't exist or it's a new track
+        if ids not in self.tracks:
+          self.tracks[ids] = Track(ids, v_lead, self.kalman_params)
+        self.tracks[ids].update(rpt[0], rpt[1], rpt[2], v_lead)
 
     # *** publish radarState ***
     self.radar_state_valid = sm.all_checks()
@@ -257,10 +270,19 @@ class RadarD:
         else:
           self.lead_prob_filters[i].update(lead_prob)
 
-      self.radar_state.leadOne = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
-                                          self.CP, self.CP_SP, low_speed_override=True)
-      self.radar_state.leadTwo = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
-                                          self.CP, self.CP_SP, low_speed_override=False)
+      if self.honda_bosch_a is not None:
+        self.radar_state.leadOne, self.radar_state.leadTwo = self.honda_bosch_a.leads(sm, self, model_v_ego)
+        # leadTwo on leadOne's radar track would bypass the leadOne-only bounds; publish it as no lead
+        lead_one: Any = self.radar_state.leadOne
+        lead_two: Any = self.radar_state.leadTwo
+        if (lead_one.present and lead_one.radar and lead_two.present and lead_two.radar and
+            lead_one.radarTrackId == lead_two.radarTrackId):
+          self.radar_state.leadTwo = {'present': False}
+      else:
+        self.radar_state.leadOne = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
+                                            self.CP, self.CP_SP, low_speed_override=True)
+        self.radar_state.leadTwo = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
+                                            self.CP, self.CP_SP, low_speed_override=False)
 
   def publish(self, pm: messaging.PubMaster):
     assert self.radar_state is not None
@@ -269,6 +291,37 @@ class RadarD:
     radar_msg.valid = self.radar_state_valid
     radar_msg.radarState = self.radar_state
     pm.send("radarState", radar_msg)
+
+
+def honda_radard(params, CP: structs.CarParams, CP_SP: structs.CarParamsSP) -> RadarD:
+  """RadarD with the Honda Bosch options read from the settings. All off: plain RadarD, as upstream.
+
+  - HondaBoschLeadPolicy: the Bosch-A lead policy replaces the lead selection, and does the XCP speed work itself
+    when HondaXcpRadarRefine is on.
+  - HondaXcpRadarRefine without the lead policy: track_refiner.py swaps in the XCP speed ahead of stock radard.
+  XCP never creates a track either way.
+  optional_services are inputs that must never gate radarState validity."""
+  from openpilot.sunnypilot.selfdrive.car.honda_xcp import gate, radar_point_status
+  refine = gate.refine_enabled(params, CP, CP_SP)
+  policy = None
+  xcp_refiner = None
+  optional_services: list[str] = ['xcpRadar'] if refine else []
+  if gate.lead_policy_enabled(params, CP, CP_SP):
+    from openpilot.sunnypilot.selfdrive.car.honda_xcp import lead_policy
+    lead_policy.arm_lead_policy(gate.xcp_lead_rules_enabled(params, CP, CP_SP))
+    policy = lead_policy.BoschALeadPolicy(xcp_assist=refine, xcp_path=None)
+    optional_services.append(radar_point_status.SERVICE)
+    cloudlog.warning(f"radard: Honda Bosch-A lead policy on, xcp assist {'on' if refine else 'off'}, " +
+                     f"xcp lead rules {'on' if lead_policy.XCP_LEAD_POLICY else 'off'}")
+  elif refine:
+    from openpilot.sunnypilot.selfdrive.car.honda_xcp.track_refiner import XcpTrackRefiner
+    xcp_refiner = XcpTrackRefiner()
+    cloudlog.warning("radard: Honda XCP track refiner on")
+
+  RD = RadarD(CP, CP_SP, CP.radarDelay, honda_bosch_a=policy)
+  RD.xcp_refiner = xcp_refiner
+  RD.optional_services = optional_services
+  return RD
 
 
 # fuses camera and radar data for best lead detection
@@ -285,29 +338,18 @@ def main() -> None:
   cloudlog.info("radard got CarParamsSP")
 
   # *** setup messaging
-  # Honda Bosch: optionally refine the object bank radar tracks with the radar's own speed, read over XCP by xcpd.
-  # XCP never creates a track.
-  xcp_refiner = None
-  from openpilot.sunnypilot.selfdrive.car.honda_xcp.gate import refine_enabled
-  if refine_enabled(Params(), CP, CP_SP):
-    from openpilot.sunnypilot.selfdrive.car.honda_xcp.track_refiner import XcpTrackRefiner
-    xcp_refiner = XcpTrackRefiner()
-    cloudlog.warning("radard: Honda XCP track refiner on")
-
-  # xcpRadar is optional input: without it the tracks pass through unrefined, so it never gates radarState validity
-  xcp_services = ['xcpRadar'] if xcp_refiner is not None else []
-  sm = messaging.SubMaster(['modelV2', 'carState', 'radarTracks'] + xcp_services, poll='modelV2',
-                           ignore_alive=xcp_services, ignore_avg_freq=xcp_services, ignore_valid=xcp_services)
+  RD = honda_radard(Params(), CP, CP_SP)
+  sm = messaging.SubMaster(['modelV2', 'carState', 'radarTracks'] + RD.optional_services, poll='modelV2',
+                           ignore_alive=RD.optional_services, ignore_avg_freq=RD.optional_services,
+                           ignore_valid=RD.optional_services)
   pm = messaging.PubMaster(['radarState'])
-
-  RD = RadarD(CP, CP_SP, CP.radarDelay)
 
   while 1:
     sm.update()
 
     rr = sm['radarTracks']
-    if xcp_refiner is not None:
-      rr = xcp_refiner.update(sm, rr)
+    if RD.xcp_refiner is not None:
+      rr = RD.xcp_refiner.update(sm, rr)
     RD.update(sm, rr)
     RD.publish(pm)
 

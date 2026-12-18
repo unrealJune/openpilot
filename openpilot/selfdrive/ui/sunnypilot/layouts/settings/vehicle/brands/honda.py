@@ -32,6 +32,16 @@ DESCRIPTIONS = {
     'XCP never creates a track or a lead. Needs both settings above on. ' +
     'Experimental and not road tested. Applies on the next drive.'
   ),
+  'bosch_lead_policy': tr_noop(
+    'Replaces stock lead selection with the lead policy from Biscuit Labs: keeps a lead through brief camera ' +
+    'disagreement, bounds lead braking, and filters the XCP speed when the XCP refine setting is on. ' +
+    'Needs Radar Tracks on. Tuned on other cars and not road tested here. Applies on the next drive.'
+  ),
+  'xcp_lead_rules': tr_noop(
+    'Adds the extra XCP lead rules on top of the lead policy: a short hold when the pairing drops, an early lead ' +
+    'when the camera agrees, and a vote against a contradicted camera speed. ' +
+    'Needs the lead policy and the XCP refine setting on. Not road tested here. Applies on the next drive.'
+  ),
 }
 
 
@@ -70,7 +80,24 @@ class HondaSettings(BrandSettings):
                        ui_state.params.get_bool("HondaBoschRadarTracks")),
     )
 
-    self.items = [self.enforce_stock_longitudinal, self.bosch_radar_tracks, self.xcp_radar, self.xcp_radar_refine]
+    self.bosch_lead_policy = toggle_item_sp(
+      lambda: tr("Bosch: Lead Policy (Alpha)"),
+      description=lambda: tr(DESCRIPTIONS["bosch_lead_policy"]),
+      initial_state=ui_state.params.get_bool("HondaBoschLeadPolicy"),
+      callback=self._on_bosch_lead_policy,
+      enabled=lambda: not ui_state.engaged and ui_state.params.get_bool("HondaBoschRadarTracks"),
+    )
+    self.xcp_lead_rules = toggle_item_sp(
+      lambda: tr("Bosch: XCP Lead Rules (Alpha)"),
+      description=lambda: tr(DESCRIPTIONS["xcp_lead_rules"]),
+      initial_state=ui_state.params.get_bool("HondaXcpLeadRules"),
+      callback=self._on_xcp_lead_rules,
+      enabled=lambda: (not ui_state.engaged and ui_state.params.get_bool("HondaBoschLeadPolicy") and
+                       ui_state.params.get_bool("HondaXcpRadarRefine")),
+    )
+
+    self.items = [self.enforce_stock_longitudinal, self.bosch_radar_tracks, self.xcp_radar, self.xcp_radar_refine,
+                  self.bosch_lead_policy, self.xcp_lead_rules]
 
   def _request_onroad_cycle(self):
     # Bosch (alphaLongitudinalAvailable): the CarController applies the change through an onroad cycle
@@ -114,14 +141,33 @@ class HondaSettings(BrandSettings):
     content = f"<h1>{item.title}</h1><br><p>{item.description}</p>"
     gui_app.push_widget(ConfirmDialog(content, tr("Enable"), rich=True, callback=confirm_callback))
 
+  def _clear_lead_rules(self):
+    ui_state.params.put_bool("HondaXcpLeadRules", False)
+    self.xcp_lead_rules.action_item.set_state(False)
+
   def _clear_refine(self):
     ui_state.params.put_bool("HondaXcpRadarRefine", False)
     self.xcp_radar_refine.action_item.set_state(False)
+    self._clear_lead_rules()
+
+  def _clear_lead_policy(self):
+    ui_state.params.put_bool("HondaBoschLeadPolicy", False)
+    self.bosch_lead_policy.action_item.set_state(False)
+    self._clear_lead_rules()
 
   def _on_bosch_radar_tracks(self, state: bool):
     self._confirm_then_set(self.bosch_radar_tracks, "HondaBoschRadarTracks", state)
     if not state:
       self._clear_refine()
+      self._clear_lead_policy()
+
+  def _on_bosch_lead_policy(self, state: bool):
+    self._confirm_then_set(self.bosch_lead_policy, "HondaBoschLeadPolicy", state)
+    if not state:
+      self._clear_lead_rules()
+
+  def _on_xcp_lead_rules(self, state: bool):
+    self._confirm_then_set(self.xcp_lead_rules, "HondaXcpLeadRules", state)
 
   def _on_xcp_radar(self, state: bool):
     ui_state.params.put_bool("HondaXcpRadar", state)
@@ -148,3 +194,5 @@ class HondaSettings(BrandSettings):
     self.bosch_radar_tracks.set_visible(bosch_radar)
     self.xcp_radar.set_visible(bosch_radar)
     self.xcp_radar_refine.set_visible(bosch_radar)
+    self.bosch_lead_policy.set_visible(bosch_radar)
+    self.xcp_lead_rules.set_visible(bosch_radar)

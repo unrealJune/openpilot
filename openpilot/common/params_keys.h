@@ -56,6 +56,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"GsmRoaming", {PERSISTENT | BACKUP, BOOL}},
     {"HardwareSerial", {PERSISTENT, STRING}},
     {"HasAcceptedTerms", {PERSISTENT, STRING, "0"}},
+    {"HondaBoschLeadPolicy", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"HondaBoschRadarTracks", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"HondaBrakePIDParams", {PERSISTENT, FLOAT}},
     {"HondaCarGasScaleParams", {PERSISTENT, FLOAT}},
@@ -394,6 +395,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     // sunnypilot car specific params
     {"HondaEnforceStockLongitudinal", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"HondaXcpLeadRules", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"HondaXcpRadar", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"HondaXcpRadarRefine", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"HyundaiLongitudinalTuning", {PERSISTENT | BACKUP, INT, "0"}},

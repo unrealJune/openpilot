@@ -72,7 +72,8 @@ class Car:
   def __init__(self, CI=None, RI=None) -> None:
     self.can_sock = messaging.sub_sock('can', timeout=20)
     self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents', 'modelV2'] + ['carControlSP', 'longitudinalPlanSP'])
-    self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'] + ['carParamsSP', 'carStateSP'])
+    self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'] + ['carParamsSP', 'carStateSP'] +
+                                   ['hondaRadarPointStatus'])
 
     self.can_rcv_cum_timeout_counter = 0
 
@@ -222,6 +223,22 @@ class Car:
 
     return CS, CS_SP, RD
 
+  def radar_publish(self, RD: structs.RadarDataT):
+    tracks_msg = messaging.new_message('radarTracks')
+    # only CAN errors are invalid like carState, selfdrived handles the radar's own errors
+    tracks_msg.valid = not RD.errors.canError
+    tracks_msg.radarTracks = RD
+    self.pm.send('radarTracks', tracks_msg)
+
+    # Honda Bosch-A object bank: the radar's STATUS per point, for radard's lead policy
+    point_statuses = getattr(self.RI, 'point_statuses', None)
+    if point_statuses is not None:
+      from openpilot.sunnypilot.selfdrive.car.honda_xcp import radar_point_status
+      status_msg = messaging.new_message(radar_point_status.SERVICE, valid=True)
+      radar_point_status.write(status_msg.hondaRadarPointStatus, tracks_msg.logMonoTime, point_statuses)
+      self.pm.send(radar_point_status.SERVICE, status_msg)
+      self.radar_point_status = (tracks_msg.logMonoTime, dict(point_statuses))
+
   def state_publish(self, CS: car.CarState, CS_SP: custom.CarStateSP, RD: structs.RadarDataT | None):
     """carState and carParams publish loop"""
 
@@ -247,11 +264,7 @@ class Car:
     self.pm.send('carState', cs_send)
 
     if RD is not None:
-      tracks_msg = messaging.new_message('radarTracks')
-      # only CAN errors are invalid like carState, selfdrived handles the radar's own errors
-      tracks_msg.valid = not RD.errors.canError
-      tracks_msg.radarTracks = RD
-      self.pm.send('radarTracks', tracks_msg)
+      self.radar_publish(RD)
 
     # carParamsSP - logged every 50 seconds (> 1 per segment)
     if self.sm.frame % int(50. / DT_CTRL) == 0:

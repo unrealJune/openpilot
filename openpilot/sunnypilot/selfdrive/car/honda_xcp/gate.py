@@ -9,6 +9,14 @@ Three settings, all off by default and all read once per drive:
 - HondaXcpRadarRefine: let radard replace the speed of those radar tracks with the radar's own Doppler speed
   from XCP (track_refiner.py). Needs both settings above. XCP never creates a track or a lead.
 
+Two more, for radard's lead selection (ported from Biscuit-Labs/openpilot):
+
+- HondaBoschLeadPolicy: replace stock radard's lead selection with the Bosch-A lead policy (lead_policy.py).
+  Needs HondaBoschRadarTracks. With HondaXcpRadarRefine also on, the policy does the XCP speed work itself
+  (filtered and step limited) and track_refiner.py is not used.
+- HondaXcpLeadRules: the extra alpha XCP lead rules on top of the policy (xcp_lead_rules.py). Needs
+  HondaBoschLeadPolicy and HondaXcpRadarRefine.
+
 The radar only answers XCP after its enable flag has been set once, parked, with enable_bosch_a_xcp.py.
 """
 from opendbc.car.honda.values import HondaFlags
@@ -17,6 +25,8 @@ from opendbc.sunnypilot.car.honda.values_ext import HondaFlagsSP
 TRACKS_KEY = "HondaBoschRadarTracks"
 KEY = "HondaXcpRadar"
 REFINE_KEY = "HondaXcpRadarRefine"
+LEAD_POLICY_KEY = "HondaBoschLeadPolicy"
+XCP_LEAD_RULES_KEY = "HondaXcpLeadRules"
 
 
 def supported(CP) -> bool:
@@ -51,5 +61,23 @@ def refine_enabled(params, CP, CP_SP) -> bool:
   """radard's gate: refine_wanted, and this drive actually has object bank tracks to refine."""
   try:
     return refine_wanted(params, CP) and bool(int(CP_SP.flags) & int(HondaFlagsSP.BOSCH_RADAR_TRACKS))
+  except Exception:
+    return False
+
+
+def lead_policy_enabled(params, CP, CP_SP) -> bool:
+  """radard's gate for the Bosch-A lead policy: a supported car, object bank tracks on this drive, and the setting."""
+  try:
+    return (supported(CP) and bool(int(CP_SP.flags) & int(HondaFlagsSP.BOSCH_RADAR_TRACKS)) and
+            bool(params.get_bool(LEAD_POLICY_KEY)))
+  except Exception:
+    return False
+
+
+def xcp_lead_rules_enabled(params, CP, CP_SP) -> bool:
+  """The alpha XCP lead rules: the lead policy and the XCP refine setting both on, and the setting."""
+  try:
+    return (lead_policy_enabled(params, CP, CP_SP) and refine_enabled(params, CP, CP_SP) and
+            bool(params.get_bool(XCP_LEAD_RULES_KEY)))
   except Exception:
     return False
