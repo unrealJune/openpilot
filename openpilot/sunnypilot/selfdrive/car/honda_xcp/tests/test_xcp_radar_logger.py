@@ -2636,3 +2636,109 @@ def test_dto_frames_returns_only_xcp_dto_payloads():
   ]
   assert xcp_mod._dto_frames(evs) == [b"\x01\x02", b"\x03"]
   assert xcp_mod._dto_frames([]) == []
+
+
+def _tgv_cp():
+  fw = SimpleNamespace(ecu="fwdRadar", fwVersion=b"36802-TGV-A060\x00\x00")
+  return SimpleNamespace(brand="honda", flags=int(HondaFlags.BOSCH), passive=False, carFw=[fw])
+
+
+def _run_aeb_probe(logger, ram, tx_out, t, steps, refuse_probe=False):
+  """Drive the logger for `steps` 20 ms round trips. Returns (end time, probe reads as (offset, size), track reads)."""
+  base = xcp_mod._ARRAY_B_LAYOUT_BY_FW["36802-TGV-A060"].tx_out_base
+  probe_reads, track_reads = [], 0
+  for _ in range(steps):
+    sends = logger.next_can_sends(t)
+    if sends:
+      pkt = bytes(sends[0].dat)
+      assert pkt[0] == 0xF4, "the probe must only ever send SHORT_UPLOAD"
+      sz, addr = pkt[1], int.from_bytes(pkt[4:8], "big")
+      if base <= addr < base + len(tx_out):
+        probe_reads.append((addr - base, sz))
+        rep = b"\xFE\x22" if refuse_probe else b"\xFF" + bytes(tx_out[addr - base : addr - base + sz])
+      else:
+        off = addr - logger._rec0
+        assert 0 <= off < NUM_SLOTS * STRIDE, f"unexpected read {addr:#x}"
+        track_reads += 1
+        rep = b"\xFF" + bytes(ram[off : off + sz])
+      logger.observe_can([(t, [(XCP_DTO, rep, XCP_BUS)])], t + 19_000_000, v_ego=15.0)
+    t += 20_000_000
+  return t, probe_reads, track_reads
+
+
+def test_aeb_probe_reads_and_decodes_the_tx_output_struct(monkeypatch):
+  rows = _capture_events(monkeypatch)
+  ram = bytearray(NUM_SLOTS * STRIDE)
+  _write_slot(ram, 4, {"x": 32.0, "vx": -1.5, "ax": -0.8, "y": 0.1, "vy": 0.0, "flags": 0xE0C0, "sub": 0x0400, "age": 35, "qual": 25, "cls": 85})
+  tx_out = bytearray(0x48)
+  tx_out[0x08:0x0A] = (0x0123).to_bytes(2, "big")               # gas request
+  tx_out[0x0C:0x0E] = (-250).to_bytes(2, "big", signed=True)    # accel request
+  tx_out[0x38:0x3A] = (0x8000 | 0x4000 | 0x0100).to_bytes(2, "big")  # brake request, AEB status, brake lights
+  tx_out[0x3A] = 0x80 | 0x08                                    # control_on = 2, faulted
+  tx_out[0x40:0x44] = ((5 << 23) | (1 << 16)).to_bytes(4, "big")  # AEB braking level 5, prepare
+
+  logger = XcpRadarLogger(_tgv_cp(), probe_aeb=True)
+  assert logger._aeb_probe_enabled is True
+  t = _unlock_logger(logger, 1_000_000_000)
+  t, probe_reads, track_reads = _run_aeb_probe(logger, ram, tx_out, t, 100)  # 2 s
+  assert logger.state == "READY"
+  logger.close()
+
+  assert set(probe_reads) == {(0x08, 6), (0x38, 7), (0x40, 4)}
+  assert 9 * 3 <= len(probe_reads) <= 11 * 3      # 5 rounds/s
+  assert track_reads >= 60                        # the track scheduler keeps most of the budget
+  ap = rows[-1]["aeb_probe"]
+  assert ap["base"] == "0x4003e7dc"
+  assert (ap["gas_raw"], ap["accel_raw"]) == (0x0123, -250)
+  assert (ap["brake_request"], ap["aeb_status"], ap["brake_lights"], ap["standstill"]) == (1, 1, 1, 0)
+  assert (ap["control_on"], ap["acc_faulted"]) == (2, 1)
+  assert (ap["aeb_braking"], ap["aeb_prepare"]) == (5, 1)
+  assert ap["f40_raw"] == tx_out[0x40:0x44].hex()
+  assert ap["last_err"] is None and ap["timeouts"] == 0
+  assert min(ap["cmd_ns"], ap["f38_ns"], ap["f40_ns"]) > 0
+
+
+def test_aeb_probe_is_off_by_default_and_for_unknown_firmware(monkeypatch):
+  rows = _capture_events(monkeypatch)
+  ram = bytearray(NUM_SLOTS * STRIDE)
+  logger = XcpRadarLogger(_tgv_cp())  # no params, no probe_aeb
+  assert logger._aeb_probe_enabled is False
+  t = _unlock_logger(logger, 1_000_000_000)
+  _, probe_reads, _ = _run_aeb_probe(logger, ram, bytearray(0x48), t, 50)
+  logger.close()
+  assert probe_reads == []
+  assert all("aeb_probe" not in r for r in rows)
+
+  other = SimpleNamespace(brand="honda", flags=int(HondaFlags.BOSCH), passive=False)
+  assert XcpRadarLogger(other, probe_aeb=True)._aeb_probe_enabled is False  # address not known for this radar
+
+  class _Params:
+    def __init__(self, on):
+      self.on = on
+
+    def get_bool(self, key):
+      return key in self.on
+
+  cp = SimpleNamespace(brand="honda", flags=int(HondaFlags.BOSCH), passive=False, notCar=False, dashcamOnly=False,
+                       carFw=_tgv_cp().carFw)
+  assert XcpRadarLogger(cp, params=_Params({"HondaXcpRadar"}))._aeb_probe_enabled is False
+  assert XcpRadarLogger(cp, params=_Params({"HondaXcpRadar", "HondaXcpAebProbe"}))._aeb_probe_enabled is True
+  assert XcpRadarLogger(cp, params=_Params({"HondaXcpAebProbe"}))._aeb_probe_enabled is False
+
+
+def test_aeb_probe_turns_itself_off_when_the_radar_refuses_the_address(monkeypatch):
+  rows = _capture_events(monkeypatch)
+  ram = bytearray(NUM_SLOTS * STRIDE)
+  _write_slot(ram, 4, {"x": 32.0, "vx": -1.5, "ax": -0.8, "y": 0.1, "vy": 0.0, "flags": 0xE0C0, "sub": 0x0400, "age": 35, "qual": 25, "cls": 85})
+  logger = XcpRadarLogger(_tgv_cp(), probe_aeb=True)
+  t = _unlock_logger(logger, 1_000_000_000)
+  t, probe_reads, track_reads = _run_aeb_probe(logger, ram, bytearray(0x48), t, 150, refuse_probe=True)
+  logger.close()
+
+  assert len(probe_reads) == xcp_mod.AEB_PROBE_MAX_ERRORS  # one read per round until it gives up
+  assert logger._aeb_probe_enabled is False
+  assert logger.state == "READY"                           # a refused probe read never drops the XCP session
+  assert track_reads >= 100
+  ap = rows[-1]["aeb_probe"]
+  assert ap["last_err"] == "fe22" and ap["last_err_addr"] == "0x4003e7e4"
+  assert ap["aeb_status"] is None

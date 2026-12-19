@@ -396,6 +396,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     // sunnypilot car specific params
     {"HondaEnforceStockLongitudinal", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"HondaXcpAebProbe", {PERSISTENT, BOOL, "0"}},
     {"HondaXcpLeadRules", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"HondaXcpRadar", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"HondaXcpRadarRefine", {PERSISTENT | BACKUP, BOOL, "0"}},

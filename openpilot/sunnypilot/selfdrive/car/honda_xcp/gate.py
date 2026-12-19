@@ -17,6 +17,12 @@ Two more, for radard's lead selection (ported from Biscuit-Labs/openpilot):
 - HondaXcpLeadRules: the extra alpha XCP lead rules on top of the policy (xcp_lead_rules.py). Needs
   HondaBoschLeadPolicy and HondaXcpRadarRefine.
 
+One debug setting, with no toggle in the UI:
+
+- HondaXcpAebProbe: xcpd also reads the radar's AEB and accel request state (the struct it packs 0x1DF from) and
+  adds it to the 20 Hz log event. Read only, nothing uses it for control. Needs HondaXcpRadar and a radar
+  firmware whose address is known. Set it with: echo -n 1 > /data/params/d/HondaXcpAebProbe
+
 The radar only answers XCP after its enable flag has been set once, parked, with enable_bosch_a_xcp.py.
 """
 from opendbc.car.honda.values import HondaFlags
@@ -27,6 +33,7 @@ KEY = "HondaXcpRadar"
 REFINE_KEY = "HondaXcpRadarRefine"
 LEAD_POLICY_KEY = "HondaBoschLeadPolicy"
 XCP_LEAD_RULES_KEY = "HondaXcpLeadRules"
+AEB_PROBE_KEY = "HondaXcpAebProbe"
 
 
 def supported(CP) -> bool:
@@ -45,6 +52,14 @@ def supported(CP) -> bool:
 def xcpd_enabled(params, CP) -> bool:
   try:
     return supported(CP) and bool(params.get_bool(KEY))
+  except Exception:
+    return False
+
+
+def aeb_probe_wanted(params, CP) -> bool:
+  """xcpd's gate for the debug AEB state probe."""
+  try:
+    return xcpd_enabled(params, CP) and bool(params.get_bool(AEB_PROBE_KEY))
   except Exception:
     return False
 

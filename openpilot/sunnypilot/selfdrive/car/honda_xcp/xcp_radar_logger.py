@@ -173,6 +173,20 @@ WAYB_OUT18_STRIDE = 18
 WAYB_T1_NUM_SLOTS = 32
 WAYB_OUT18_SCAN_PER_ROUND = 4
 
+# Tx output probe (debug, off unless the HondaXcpAebProbe setting is on and the firmware's address is known).
+# The radar fills its 0x1DF ACC_CONTROL frame from one output struct; this reads the AEB and accel request
+# fields of that struct so they can be compared with the frame on the bus, and watched while the radar is
+# silenced. Read only. Offsets and bit positions are from the 0x1DF packer in 36802-TGV-A060 (flash 0xe6398),
+# static analysis only: not yet checked against the bus.
+# One round is three reads, so 5 rounds/s takes about 15 reads/s from the track scheduler.
+AEB_PROBE_INTERVAL_NS = 200_000_000
+AEB_PROBE_MAX_ERRORS = 3  # 0xFE answers before the probe turns itself off for the rest of the drive
+AEB_PROBE_READS = (
+  ("aeb:cmd", 0x08, 6),  # +0x08 u16 gas request, +0x0C s16 accel request (before the radar's scaling)
+  ("aeb:f38", 0x38, 7),  # +0x38 u16 brake/AEB flags, +0x3A u8 ACC state flags
+  ("aeb:f40", 0x40, 4),  # +0x40 u32 AEB prepare / braking level
+)
+
 
 @dataclass(frozen=True)
 class _ArrayBLayout:
@@ -183,6 +197,7 @@ class _ArrayBLayout:
   wayb_t1_base: int
   wayb_out18_base: int
   wayb_p_base: int
+  tx_out_base: int | None = None  # the struct the radar packs 0x1DF from (AEB probe); None = not known for this FW
 
 
 # Two Honda Bosch-A Array B record families (verified via PowerPC VLE disassembly):
@@ -267,8 +282,10 @@ _ARRAY_B_LAYOUT_BY_FW: dict[str, _ArrayBLayout] = {
   # 10 ctor pages, no failed pages): anchor e_li r4,5464 at 0xafa4e clears the 16 B-header bank at 0x400381AC
   # (3 flash ha/lo refs at 0xaf746/0xaf8f6/0xaf998; next candidate 2). Way B values are defaults (probe
   # disabled). FD07 48 B, enable byte[7], factory value 0. Read live on a drive and verified.
+  # tx_out_base: pointer loaded at flash 0xe74b2 (e_lis 0x4004, -0x1824), from the full flash dump (2026-12-19).
   "36802-TGV-A060": _ArrayBLayout(
     0x400381AC, 0x400381BC, 16, 22, WAYB_DEFAULT_T1_BASE, WAYB_DEFAULT_OUT18_BASE, WAYB_DEFAULT_P_BASE,
+    tx_out_base=0x4003E7DC,
   ),
   "36802-TNY-A030": _ArrayBLayout(
     0x400360FC, 0x4003610C, 16, 22, WAYB_DEFAULT_T1_BASE, WAYB_DEFAULT_OUT18_BASE, WAYB_DEFAULT_P_BASE,
@@ -451,6 +468,7 @@ class XcpRadarLogger:
     assist_shm_path: Path | object | None = _DEFAULT_ASSIST_SHM_PATH,
     assist_fast_publish: bool | None = None,
     probe_wayb: bool | None = None,
+    probe_aeb: bool | None = None,
     pipeline_depth: int | None = None,
   ) -> None:
     resolved_layout = _resolve_array_b_layout_optional(CP)
@@ -543,6 +561,19 @@ class XcpRadarLogger:
     self._wayb_lead_cam_id: int | None = None
     self._wayb_out18_cursor = 0
     self._wayb_state: dict = self._empty_wayb_state()
+    self._aeb_base: int | None = resolved_layout.tx_out_base if resolved_layout is not None else None
+    if probe_aeb is None:
+      try:
+        from openpilot.sunnypilot.selfdrive.car.honda_xcp.gate import aeb_probe_wanted
+        probe_aeb = params is not None and bool(aeb_probe_wanted(params, CP))
+      except Exception:
+        probe_aeb = False
+    self._aeb_probe_enabled = bool(probe_aeb) and self._aeb_base is not None
+    self._aeb_queue: deque[tuple[str, int, int]] = deque()
+    self._aeb_last_round_ns = 0
+    self._aeb_errors = 0
+    self.aeb_timeout_count = 0
+    self._aeb_state: dict = self._empty_aeb_state()
     self._shm_path = Path(shm_path) if shm_path is not None else None
     if assist_shm_path is _DEFAULT_ASSIST_SHM_PATH:
       self._assist_shm_path = XCP_ASSIST_SHM_PATH if shm_path is XCP_UI_SHM_PATH else None
@@ -667,6 +698,64 @@ class XcpRadarLogger:
       "updated_ns": 0,
     }
 
+  def _empty_aeb_state(self) -> dict:
+    return {
+      "base": hex(self._aeb_base) if self._aeb_base is not None else None,
+      "updated_ns": 0,
+      "cmd_ns": 0, "f38_ns": 0, "f40_ns": 0,  # when each of the three reads last answered
+      "cmd_raw": None, "f38_raw": None, "f40_raw": None,
+      "gas_raw": None,
+      "accel_raw": None,
+      "aeb_status": None,
+      "brake_request": None,
+      "standstill": None,
+      "brake_lights": None,
+      "control_on": None,
+      "acc_faulted": None,
+      "aeb_prepare": None,
+      "aeb_braking": None,
+      "timeouts": 0,
+      "last_err": None,
+      "last_err_addr": None,
+    }
+
+  def _handle_aeb_reply_locked(self, tag: str, size: int, payload: bytes, now_ns: int) -> None:
+    if len(payload) < 1 + size:
+      return
+    b = bytes(payload[1 : 1 + size])
+    st = self._aeb_state
+    name = tag.split(":", 1)[1]
+    st[name + "_raw"] = b.hex()
+    st[name + "_ns"] = now_ns
+    st["updated_ns"] = now_ns
+    if name == "cmd":
+      st["gas_raw"] = int.from_bytes(b[0:2], "big")
+      st["accel_raw"] = int.from_bytes(b[4:6], "big", signed=True)
+    elif name == "f38":
+      w = int.from_bytes(b[0:2], "big")
+      st["brake_request"] = (w >> 15) & 1
+      st["aeb_status"] = (w >> 14) & 1
+      st["standstill"] = (w >> 10) & 1
+      st["brake_lights"] = (w >> 8) & 1
+      st["control_on"] = b[2] >> 6
+      st["acc_faulted"] = (b[2] >> 3) & 1
+    elif name == "f40":
+      w = int.from_bytes(b[0:4], "big")
+      st["aeb_braking"] = (w >> 23) & 7
+      st["aeb_prepare"] = (w >> 16) & 1
+
+  def _next_aeb_task_locked(self, now_ns: int, exclude: frozenset = frozenset()) -> tuple[str, int, int] | None:
+    if not self._aeb_probe_enabled:
+      return None
+    if not self._aeb_queue:
+      if self._aeb_last_round_ns != 0 and now_ns - self._aeb_last_round_ns < AEB_PROBE_INTERVAL_NS:
+        return None
+      self._aeb_last_round_ns = now_ns
+      self._aeb_queue.extend((tag, self._aeb_base + off, size) for tag, off, size in AEB_PROBE_READS)
+    if self._aeb_queue[0][1] in exclude:
+      return None
+    return self._aeb_queue.popleft()
+
   def _record_read_locked(self, kind: int, now_ns: int, dur_ns: int, a, b, c, d) -> None:
     if not XCP_READS_LOG:
       return
@@ -707,6 +796,8 @@ class XcpRadarLogger:
     self._wayb_last_round_ns = 0
     self._wayb_lead_slot = None
     self._wayb_lead_cam_id = None
+    self._aeb_queue.clear()
+    self._aeb_last_round_ns = 0
     self.seed_bytes = None
     self.consecutive_f4_timeouts = 0
     self._op_lead_slot = None
@@ -858,6 +949,17 @@ class XcpRadarLogger:
       self._last_done_wire = None
       if self._inflight_tail:  # tail replies are still coming: discard them in the quiet drain
         self._timeout_drain_until_ns = now_ns + F4_TIMEOUT_DRAIN_NS
+      if cmd_type == "WAYB" and str(slot).startswith("aeb:"):
+        self._aeb_state["last_err"] = data.hex()
+        self._aeb_state["last_err_addr"] = hex(offset)
+        self._aeb_state["updated_ns"] = now_ns
+        self._aeb_queue.clear()
+        self._inflight_tail.clear()
+        self._aeb_errors += 1
+        if self._aeb_errors >= AEB_PROBE_MAX_ERRORS:
+          self._aeb_probe_enabled = False
+          cloudlog.warning(f"xcp_radar_logger: AEB probe read {hex(offset)} refused {self._aeb_errors} times, probe off")
+        return
       if cmd_type == "WAYB":
         self._wayb_state["last_err"] = data.hex()
         self._wayb_state["last_err_addr"] = hex(offset)
@@ -890,7 +992,10 @@ class XcpRadarLogger:
     elif cmd_type == "WAYB":
       if len(data) >= 1 + size:
         self._record_read_locked(1, now_ns, max(0, now_ns - sent_ns), slot, offset, size, bytes(data[1 : 1 + size]).hex())
-      self._handle_wayb_reply_locked(str(slot), size, data, now_ns)
+      if str(slot).startswith("aeb:"):
+        self._handle_aeb_reply_locked(str(slot), size, data, now_ns)
+      else:
+        self._handle_wayb_reply_locked(str(slot), size, data, now_ns)
     # Pipelining: promote the next outstanding request to head. No-op at depth 1 (tail is empty).
     if self.in_flight is None and self._inflight_tail:
       self.in_flight = self._inflight_tail.popleft()
@@ -1529,6 +1634,13 @@ class XcpRadarLogger:
         self.f4_timeout_count += 1
         if self.consecutive_f4_timeouts >= 5:
           self._clear_session_locked("NEED_CONNECT")
+      elif cmd_type == "WAYB" and str(to_slot).startswith("aeb:"):
+        self.consecutive_f4_timeouts += 1
+        self.aeb_timeout_count += 1
+        self._aeb_state["timeouts"] = self.aeb_timeout_count
+        self._aeb_queue.clear()
+        if self.consecutive_f4_timeouts >= 5:
+          self._clear_session_locked("NEED_CONNECT")
       elif cmd_type == "WAYB":
         self.consecutive_f4_timeouts += 1
         self.wayb_timeout_count += 1
@@ -1588,8 +1700,9 @@ class XcpRadarLogger:
   # Scheduler fields that the READY task selectors mutate as a side effect of choosing a task.
   # A pipelined (tail) pick that is rejected for targeting an outstanding address is rolled back
   # over exactly these, so the rejection leaves no trace (no lost init task, no cursor drift).
-  _SCHED_SCALARS = ("_read_seq", "_last_probe_seq", "scan_cursor", "_stationary_init_skip_count", "_wayb_last_round_ns")
-  _SCHED_CONTAINERS = ("_protect_hist", "_init_queue", "_init_queued", "_init_stamp", "_wayb_queue")
+  _SCHED_SCALARS = ("_read_seq", "_last_probe_seq", "scan_cursor", "_stationary_init_skip_count", "_wayb_last_round_ns",
+                   "_aeb_last_round_ns")
+  _SCHED_CONTAINERS = ("_protect_hist", "_init_queue", "_init_queued", "_init_stamp", "_wayb_queue", "_aeb_queue")
 
   def _sched_snapshot_locked(self) -> tuple[dict, dict]:
     scalars = {k: getattr(self, k) for k in self._SCHED_SCALARS}
@@ -1677,6 +1790,11 @@ class XcpRadarLogger:
         return pkt
       return entry, pkt
 
+    # AEB probe (debug, normally off): not held back for an urgent lead, since that is when its fields change.
+    aeb_task = self._next_aeb_task_locked(now_ns, exclude)
+    if aeb_task is not None:
+      tag, addr, size = aeb_task
+      return _done(("WAYB", tag, addr, size, now_ns), bytes([0xF4, size, 0x00, 0x00]) + addr.to_bytes(4, "big"))
     task: tuple[int, int, int] | None = None
     # Cheap Way B check first: with WAYB_PROBE_ENABLED False it is always False, so the priority-slot ranking inside
     # _primary_lead_urgent_locked is not run a second time on every read (both checks are side-effect free; the read
@@ -1959,6 +2077,7 @@ class XcpRadarLogger:
     op_lead_slot: int | None,
     counts: tuple[int, int, int, int, int],
     wayb_probe: dict | None = None,
+    aeb_probe: dict | None = None,
   ) -> dict:
     targets.sort(key=lambda t: (abs(t["dRel_m"]), t["slot"]))
     matched_lead = next((t for t in targets if t["slot"] == op_lead_slot), None) if op_lead_slot is not None else None
@@ -1993,6 +2112,8 @@ class XcpRadarLogger:
     }
     if wayb_probe is not None:
       event_kwargs["wayb_probe"] = wayb_probe
+    if aeb_probe is not None:
+      event_kwargs["aeb_probe"] = aeb_probe
     return event_kwargs
 
   def _maybe_log_20hz(self, now_ns: int) -> None:
@@ -2012,12 +2133,14 @@ class XcpRadarLogger:
         if self._wayb_probe_enabled and self._wayb_state["updated_ns"] > 0
         else None
       )
+      aeb_probe = dict(self._aeb_state) if self._aeb_state["updated_ns"] > 0 else None
       counts = self._snapshot_counts_locked()
       if self._assist_shm_path is not None or (self._pm is not None and self._radar_topic is not None):
         self._last_assist_shm_ns = now_ns
         self._assist_shm_dirty = False
 
-    event_kwargs = self._assemble_20hz_event_kwargs(now_ns, v_ego, op_tracks, targets, op_lead_slot, counts, wayb_probe)
+    event_kwargs = self._assemble_20hz_event_kwargs(now_ns, v_ego, op_tracks, targets, op_lead_slot, counts, wayb_probe,
+                                                    aeb_probe)
     self._publish_xcp_radar(event_kwargs)
     cloudlog.event("xcp_array_b_20hz", **event_kwargs)
     self._write_ui_snapshot(now_ns, v_ego, targets)
