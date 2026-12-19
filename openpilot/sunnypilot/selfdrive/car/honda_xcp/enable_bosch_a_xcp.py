@@ -5,6 +5,8 @@ Run directly on a Comma 3X / Comma 4 over SSH after stopping openpilot/pandad:
   tmux kill-server && sleep 2
   python3 enable_bosch_a_xcp.py --status
   python3 enable_bosch_a_xcp.py --enable --parked --survey
+  python3 enable_bosch_a_xcp.py --dump --dump-range 0x30000 0x40000   # 16 page pilot: measures the read rate
+  python3 enable_bosch_a_xcp.py --dump                                # whole application flash; rerun to resume
 
 Pure Python stdlib + Comma's installed `panda` library. Never writes outside DID 0xFD07's
 single XCP-enable byte (or an exact backup restore) and enforces read-only application
@@ -18,6 +20,7 @@ import hashlib
 import importlib
 import json
 import os
+import random
 import subprocess
 import sys
 import time
@@ -62,6 +65,11 @@ HEARTBEAT_INTERVAL_S = 0.4
 # Stop once this many pages in a row fail rather than burning minutes on a dead link.
 SURVEY_MAX_CONSECUTIVE_FAILED_PAGES = 3
 
+# --dump: pages re-read and compared after the dump. Flash does not change, so a mismatch is a bad read.
+DUMP_VERIFY_PAGES = 16
+DUMP_MANIFEST_NAME = "manifest.json"
+DUMP_SCHEMA_VERSION = 1
+
 SURVEY_CTOR_PAGES = (
   0x000A7000,
   0x000A8000,
@@ -105,6 +113,22 @@ def expand_survey_scan(lo: int, hi: int, step: int = PAGE_SIZE) -> tuple[int, ..
   if lo >= hi:
     raise ValueError(f"--survey-scan needs LO < HI: 0x{lo:08x} >= 0x{hi:08x}")
   return tuple(check_survey_page(a) for a in range(lo, hi, step))
+
+
+def dump_range_from_args(args: argparse.Namespace) -> tuple[int, int]:
+  """Return the page-aligned [lo, hi) for --dump: --dump-range LO HI, or the whole application flash."""
+  if args.dump_range is None:
+    return FLASH_APP_LO, FLASH_APP_HI
+  try:
+    lo, hi = (int(v, 0) for v in args.dump_range)
+  except ValueError:
+    raise ValueError(f"Invalid --dump-range (use 0x hex): {args.dump_range!r}") from None
+  if lo >= hi:
+    raise ValueError(f"--dump-range needs LO < HI: 0x{lo:08x} >= 0x{hi:08x}")
+  if hi % PAGE_SIZE != 0 or hi > FLASH_APP_HI:
+    raise ValueError(f"Invalid --dump-range end: 0x{hi:08x}")
+  check_survey_page(lo)
+  return lo, hi
 
 
 def survey_pages_from_args(args: argparse.Namespace) -> tuple[int, ...]:
@@ -762,6 +786,230 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
   os.replace(tmp, path)
 
 
+def _atomic_write_bytes(path: Path, raw: bytes) -> None:
+  path.parent.mkdir(parents=True, exist_ok=True)
+  tmp = path.with_name(f".{path.name}.tmp")
+  fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+  try:
+    os.write(fd, raw)
+    os.fsync(fd)
+  finally:
+    os.close(fd)
+  os.replace(tmp, path)
+
+
+def _dump_page_path(out_dir: Path, page_addr: int) -> Path:
+  return out_dir / "pages" / f"flash_{page_addr:08x}.bin"
+
+
+def _xcp_relink(xcp: XcpClient) -> bool:
+  """Reconnect and unlock after a page failed. False when the radar does not answer."""
+  xcp.connected = False
+  try:
+    resp = xcp.connect()
+    if resp is None or resp[0] != 0xFF:
+      return False
+    if xcp.get_status()[2] & 0x04:
+      xcp.unlock()
+  except (RuntimeError, TimeoutError):
+    return False
+  return True
+
+
+def _load_dump_manifest(out_dir: Path, *, radar_fw: str, banner_sha: str) -> dict[int, str]:
+  """Return {page_addr: sha256} for the pages an earlier run in out_dir captured and that are still intact.
+
+  Refuses a directory that holds another radar's dump: mixing two images would give a file that looks whole.
+  """
+  path = out_dir / DUMP_MANIFEST_NAME
+  if not path.exists():
+    return {}
+  prev = json.loads(path.read_text())
+  if prev.get("radar_fw") != radar_fw or prev.get("banner_sha256") != banner_sha:
+    raise RuntimeError(
+      f"{out_dir} holds a dump of '{prev.get('radar_fw')}', not this radar ('{radar_fw}'); use another --dump-dir"
+    )
+  have: dict[int, str] = {}
+  for addr_s, sha in (prev.get("pages") or {}).items():
+    addr = int(addr_s, 16)
+    page_path = _dump_page_path(out_dir, addr)
+    if page_path.exists():
+      raw = page_path.read_bytes()
+      if len(raw) == PAGE_SIZE and hashlib.sha256(raw).hexdigest() == sha:
+        have[addr] = sha
+  return have
+
+
+def run_flash_dump(
+  xcp: XcpClient,
+  *,
+  radar_fw: str,
+  out_dir: Path,
+  lo: int = FLASH_APP_LO,
+  hi: int = FLASH_APP_HI,
+  verify_pages: int = DUMP_VERIFY_PAGES,
+) -> dict:
+  """Read application flash [lo, hi) page by page over read-only XCP into out_dir.
+
+  Every page is written and the manifest updated as soon as the page is read, so a run that is stopped or
+  loses the link keeps what it has, and running the same command again reads only the pages still missing.
+  The single image file is written once every page of the range is on disk.
+  """
+  check_survey_page(lo)
+  if hi % PAGE_SIZE != 0 or hi > FLASH_APP_HI or lo >= hi:
+    raise ValueError(f"Invalid dump range: [0x{lo:08x}, 0x{hi:08x})")
+  wanted = list(range(lo, hi, PAGE_SIZE))
+
+  def read_page(addr: int) -> bytes:
+    return xcp.read_flash(addr, PAGE_SIZE, retries=SURVEY_READ_RETRIES, timeout=SURVEY_READ_TIMEOUT, pace=SURVEY_READ_PACE)
+
+  banner = xcp.read_flash(
+    FLASH_APP_LO, BANNER_LEN, retries=SURVEY_READ_RETRIES, timeout=SURVEY_READ_TIMEOUT, pace=SURVEY_READ_PACE
+  )
+  banner_sha = hashlib.sha256(banner).hexdigest()
+  have = _load_dump_manifest(out_dir, radar_fw=radar_fw, banner_sha=banner_sha)
+  resumed = sum(1 for a in wanted if a in have)
+
+  failed: dict[int, str] = {}
+  verify_mismatches: list[int] = []
+  manifest: dict = {
+    "schema_version": DUMP_SCHEMA_VERSION,
+    "radar_fw": radar_fw,
+    "banner_ascii": banner.split(b"\x00", 1)[0].decode("ascii", errors="replace"),
+    "banner_hex": banner.hex(),
+    "banner_sha256": banner_sha,
+    "page_size": PAGE_SIZE,
+  }
+
+  def save_manifest() -> None:
+    missing = [a for a in wanted if a not in have]
+    manifest.update({
+      "updated_utc": datetime.now(UTC).isoformat(),
+      "range": [hex(lo), hex(hi)],
+      "pages": {hex(a): have[a] for a in sorted(have)},
+      "missing_pages": [hex(a) for a in missing],
+      "failed_pages": [{"page_addr": hex(a), "detail": failed[a]} for a in sorted(failed)],
+      "verify_mismatches": [hex(a) for a in verify_mismatches],
+      "complete": not missing,
+    })
+    _atomic_write_json(out_dir / DUMP_MANIFEST_NAME, manifest)
+
+  save_manifest()
+  todo = [a for a in wanted if a not in have]
+  print(f"Dump [0x{lo:08x}, 0x{hi:08x}): {len(wanted)} pages, {resumed} already on disk, {len(todo)} to read -> {out_dir}")
+
+  t_start = time.monotonic()
+  read_count = 0
+  link_dead = False
+
+  def capture(addr: int) -> bool:
+    nonlocal read_count
+    try:
+      raw = read_page(addr)
+    except (RuntimeError, TimeoutError) as exc:
+      failed[addr] = str(exc)
+      return False
+    _atomic_write_bytes(_dump_page_path(out_dir, addr), raw)
+    have[addr] = hashlib.sha256(raw).hexdigest()
+    failed.pop(addr, None)
+    read_count += 1
+    save_manifest()
+    return True
+
+  # Two passes: the second retries pages that failed while the link was otherwise alive.
+  for attempt in range(2):
+    queue = [a for a in todo if a not in have]
+    if not queue or link_dead:
+      break
+    consecutive_failed = 0
+    for i, addr in enumerate(queue):
+      ok = capture(addr)
+      if not ok and _xcp_relink(xcp):
+        ok = capture(addr)
+      if ok:
+        consecutive_failed = 0
+        elapsed = max(time.monotonic() - t_start, 1e-6)
+        rate = read_count * PAGE_SIZE / elapsed
+        left = len([a for a in wanted if a not in have])
+        print(f"  0x{addr:08x} ok  {len(have)}/{len(wanted)} pages  {rate:,.0f} B/s  about {left * PAGE_SIZE / rate / 60:.1f} min left")
+        continue
+      consecutive_failed += 1
+      print(f"WARN: page 0x{addr:08x} unreadable ({failed[addr]})", file=sys.stderr)
+      if consecutive_failed >= SURVEY_MAX_CONSECUTIVE_FAILED_PAGES:
+        link_dead = True
+        print(
+          f"WARN: {consecutive_failed} pages in a row unreadable; the XCP link looks dead. "
+          + f"Stopping with {len(queue) - i - 1} page(s) not tried. Run the same command again to resume.",
+          file=sys.stderr,
+        )
+        break
+    save_manifest()
+    if attempt == 0 and failed and not link_dead:
+      print(f"Retrying {len(failed)} failed page(s)")
+
+  # Re-read a sample and compare. A page that differs is dropped so the next run reads it again.
+  verified = 0
+  if verify_pages > 0 and not link_dead:
+    candidates = [a for a in wanted if a in have]
+    for addr in random.sample(candidates, min(verify_pages, len(candidates))):
+      try:
+        again = read_page(addr)
+      except (RuntimeError, TimeoutError):
+        break
+      if hashlib.sha256(again).hexdigest() == have[addr]:
+        verified += 1
+      else:
+        verify_mismatches.append(addr)
+        del have[addr]
+        with suppress(OSError):
+          _dump_page_path(out_dir, addr).unlink()
+    verify_mismatches.sort()
+    save_manifest()
+
+  image_path: Path | None = None
+  if all(a in have for a in wanted):
+    image = b"".join(_dump_page_path(out_dir, a).read_bytes() for a in wanted)
+    image_path = out_dir / f"{_sanitize_fw(radar_fw)}_{lo:08x}_{hi:08x}.bin"
+    _atomic_write_bytes(image_path, image)
+    manifest["image"] = {"file": image_path.name, "size": len(image), "sha256": hashlib.sha256(image).hexdigest()}
+    save_manifest()
+
+  elapsed = time.monotonic() - t_start
+  return {
+    "out_dir": str(out_dir),
+    "range": [hex(lo), hex(hi)],
+    "pages_total": len(wanted),
+    "pages_on_disk": sum(1 for a in wanted if a in have),
+    "pages_resumed": resumed,
+    "pages_read": read_count,
+    "failed_pages": [hex(a) for a in sorted(failed)],
+    "verified_pages": verified,
+    "verify_mismatches": [hex(a) for a in verify_mismatches],
+    "complete": image_path is not None,
+    "image_path": str(image_path) if image_path else None,
+    "image_sha256": manifest.get("image", {}).get("sha256") if image_path else None,
+    "elapsed_s": round(elapsed, 2),
+    "bytes_per_s": round(read_count * PAGE_SIZE / elapsed, 1) if elapsed > 0 and read_count else None,
+  }
+
+
+def _print_dump_summary(res: dict) -> None:
+  print(f"Dump: {res['pages_on_disk']}/{res['pages_total']} pages on disk "
+        + f"({res['pages_read']} read this run, {res['pages_resumed']} from an earlier run) in {res['elapsed_s']} s")
+  if res["bytes_per_s"]:
+    full_min = (FLASH_APP_HI - FLASH_APP_LO) / res["bytes_per_s"] / 60
+    print(f"Read rate {res['bytes_per_s']:,.0f} B/s: the whole application flash would take about {full_min:.0f} min")
+  if res["verify_mismatches"]:
+    print(f"WARNING: {len(res['verify_mismatches'])} page(s) read differently the second time and were dropped: "
+          + ", ".join(res["verify_mismatches"]))
+  else:
+    print(f"Re-read check: {res['verified_pages']} page(s) matched")
+  if res["complete"]:
+    print(f"Image: {res['image_path']}\nsha256: {res['image_sha256']}")
+  else:
+    print(f"INCOMPLETE: {res['pages_total'] - res['pages_on_disk']} page(s) missing. Run the same command again to resume.")
+
+
 def _default_backup_dir() -> Path:
   if os.path.isdir("/data") and os.access("/data", os.W_OK):
     return Path("/data/xcp_fd07_backups")
@@ -823,6 +1071,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
   mode.add_argument("--disable", action="store_true", help="Backup DID 0xFD07 and set XCP enable byte = 0x00 (requires --parked)")
   mode.add_argument("--restore", type=Path, help="Restore exact DID 0xFD07 bytes from backup JSON (requires --parked)")
   mode.add_argument("--survey-only", action="store_true", help="Run read-only XCP flash survey without touching DID 0xFD07")
+  mode.add_argument("--dump", action="store_true",
+                    help="Read-only, resumable dump of application flash to disk without touching DID 0xFD07")
 
   p.add_argument("--parked", action="store_true", help="Confirm vehicle is parked cleanly before any write")
   p.add_argument("--bus", type=int, default=DEFAULT_BUS, help=f"Radar CAN bus index (default {DEFAULT_BUS})")
@@ -833,12 +1083,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
   p.add_argument("--survey-scan", nargs="+", default=None, metavar=("LO", "HI"),
                  help="Override survey pages with a scan of [LO, HI) in STEP bytes (STEP defaults to 4096): LO HI [STEP]")
   p.add_argument("--survey-out", type=Path, default=None, help="Output JSON path for --survey / --survey-only")
+  p.add_argument("--dump-range", nargs=2, default=None, metavar=("LO", "HI"),
+                 help="With --dump, read only [LO, HI) (4 KB aligned) instead of the whole application flash")
+  p.add_argument("--dump-dir", type=Path, default=None, help="Output directory for --dump (rerun with the same one to resume)")
+  p.add_argument("--dump-verify", type=int, default=DUMP_VERIFY_PAGES, metavar="N",
+                 help=f"With --dump, re-read N random pages and compare (default {DUMP_VERIFY_PAGES}, 0 to skip)")
   p.add_argument("--allow-ignition-off", action="store_true", help="Allow running when Panda reports ignition off (bench only)")
   p.add_argument("--allow-unknown-fw", action="store_true", help="Allow non-36802-* firmware IDs (not recommended)")
   p.add_argument("--no-disconnect", action="store_true", help="Skip XCP 0xFE disconnect at exit")
   args = p.parse_args(argv)
-  if not (args.status or args.enable or args.disable or args.restore or args.survey_only):
+  if not (args.status or args.enable or args.disable or args.restore or args.survey_only or args.dump):
     args.status = True
+  if args.dump_range is not None and not args.dump:
+    p.error("--dump-range requires --dump")
+  if args.dump:
+    try:
+      dump_range_from_args(args)  # fail early on bad/out-of-range/misaligned addresses
+    except ValueError as exc:
+      p.error(str(exc))
   if args.survey_pages is not None and args.survey_scan is not None:
     p.error("--survey-pages and --survey-scan are mutually exclusive")
   if args.survey_pages is not None or args.survey_scan is not None:
@@ -889,6 +1151,7 @@ def run(
       "disable" if args.disable else
       "restore" if args.restore is not None else
       "survey_only" if args.survey_only else
+      "dump" if args.dump else
       "status"
     ),
     "bus": args.bus,
@@ -911,9 +1174,9 @@ def run(
     result["xcp_pre_connect"] = pre_connect.hex() if pre_connect else None
     print(f"XCP pre-check CONNECT: {pre_connect.hex() if pre_connect else 'NO REPLY (locked)'}")
 
-    if args.survey_only:
+    if args.survey_only or args.dump:
       if pre_connect is None or pre_connect[0] != 0xFF:
-        raise RuntimeError("XCP CONNECT unavailable; run --enable --parked --survey first")
+        raise RuntimeError("XCP CONNECT unavailable; run --enable --parked first")
       try:
         ident_resp = uds.expect(b"\x22\xf1\x81", 0x62)
         radar_fw = ident_resp[3:].rstrip(b"\x00").decode("ascii", errors="replace").strip()
@@ -924,6 +1187,15 @@ def run(
       result["xcp_status"] = st.hex()
       if st[2] & 0x04:
         xcp.unlock()
+      if args.dump:
+        dump_lo, dump_hi = dump_range_from_args(args)
+        dump_dir = args.dump_dir or (backup_dir / f"{_sanitize_fw(radar_fw)}_flash_dump")
+        dump_res = run_flash_dump(
+          xcp, radar_fw=radar_fw, out_dir=dump_dir, lo=dump_lo, hi=dump_hi, verify_pages=args.dump_verify
+        )
+        result["dump"] = dump_res
+        _print_dump_summary(dump_res)
+        return result
       survey_out = args.survey_out or (backup_dir / f"{_sanitize_fw(radar_fw)}_xcp_survey.json")
       survey_res = run_flash_survey(
         xcp, radar_fw=radar_fw, out_path=survey_out, pages_to_scan=survey_pages_from_args(args)

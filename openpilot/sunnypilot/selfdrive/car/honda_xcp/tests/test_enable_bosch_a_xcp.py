@@ -56,6 +56,7 @@ class _FakeRadar:
     drop_upload_from: int | None = None,
     drop_range: tuple[int, int] | None = None,
     heartbeat_timeout_frames: int | None = None,
+    xcp_reset_after_uploads: int | None = None,
   ) -> None:
     self.fw = fw
     self.fd07 = bytearray(fd07)
@@ -73,6 +74,10 @@ class _FakeRadar:
     self.drop_upload_from = drop_upload_from  # SHORT_UPLOADs at/after this addr get no reply (simulated silent region)
 
     self.drop_range = drop_range  # SHORT_UPLOADs overlapping [lo, hi) get no reply; pages above hi stay readable
+    # After this many SHORT_UPLOADs the radar drops its XCP session once: uploads go unanswered until the
+    # client connects and unlocks again.
+    self.xcp_reset_after_uploads = xcp_reset_after_uploads
+    self.uploads = 0
 
     self.bootstub = False
     self.safety_mode = tool.SAFETY_SILENT
@@ -260,6 +265,13 @@ class _FakeRadar:
       self.xcp_unlocked = True
       self._enqueue(tool.XCP_RX, b"\xff" + bytes(7))
     elif cmd == 0xF4:
+      self.uploads += 1
+      if self.xcp_reset_after_uploads is not None:
+        if self.uploads == self.xcp_reset_after_uploads:
+          self.xcp_connected = False
+          self.xcp_unlocked = False
+        if not self.xcp_unlocked:
+          return
       assert self.xcp_unlocked
       sz = pkt[1]
       addr = int.from_bytes(pkt[4:8], "big")
@@ -571,3 +583,168 @@ def test_wayb_defaults_match_logger():
   assert tool.WAYB_DEFAULT_T1_BASE == logger.WAYB_DEFAULT_T1_BASE
   assert tool.WAYB_DEFAULT_OUT18_BASE == logger.WAYB_DEFAULT_OUT18_BASE
   assert tool.WAYB_DEFAULT_P_BASE == logger.WAYB_DEFAULT_P_BASE
+
+
+# ---- --dump ----
+
+DUMP_LO = 0x40000
+DUMP_N = 4
+DUMP_HI = DUMP_LO + DUMP_N * tool.PAGE_SIZE
+
+
+def _dump_pages() -> dict[int, bytes]:
+  return {DUMP_LO + i * tool.PAGE_SIZE: hashlib.sha256(bytes([i])).digest() * (tool.PAGE_SIZE // 32) for i in range(DUMP_N)}
+
+
+def _dump_radar(**kw) -> _FakeRadar:
+  fd07 = bytearray(47)
+  fd07[6] = 1  # XCP already enabled: --dump never writes FD07
+  return _FakeRadar(fw="36802-TLA-A070", fd07=bytes(fd07), flash_pages=_dump_pages(), **kw)
+
+
+def _dump(radar: _FakeRadar, out: Path, *extra: str) -> dict:
+  argv = ["--dump", "--dump-range", hex(DUMP_LO), hex(DUMP_HI), "--dump-dir", str(out), *extra]
+  return _run(radar, argv)["dump"]
+
+
+@pytest.fixture
+def fast_reads(monkeypatch):
+  monkeypatch.setattr(tool, "SURVEY_READ_TIMEOUT", 0.01)
+  monkeypatch.setattr(tool, "SURVEY_READ_RETRIES", 2)
+  monkeypatch.setattr(tool, "SURVEY_READ_PACE", 0.0)
+
+
+def test_dump_writes_whole_range_read_only(tmp_path, fast_reads):
+  radar = _dump_radar()
+  out = tmp_path / "dump"
+  res = _dump(radar, out)
+
+  expected = b"".join(_dump_pages()[a] for a in sorted(_dump_pages()))
+  assert res["complete"] is True
+  assert res["pages_read"] == DUMP_N and res["failed_pages"] == [] and res["verify_mismatches"] == []
+  assert res["verified_pages"] == DUMP_N
+  assert Path(res["image_path"]).read_bytes() == expected
+  assert res["image_sha256"] == hashlib.sha256(expected).hexdigest()
+
+  manifest = json.loads((out / tool.DUMP_MANIFEST_NAME).read_text())
+  assert manifest["complete"] is True and manifest["missing_pages"] == []
+  assert manifest["radar_fw"] == "36802-TLA-A070"
+  assert manifest["image"]["sha256"] == res["image_sha256"]
+  assert set(manifest["pages"]) == {hex(a) for a in _dump_pages()}
+
+  # Read-only: no NVM write, no UDS session change, and only the read-only XCP commands were sent.
+  assert radar.nvm_writes == 0
+  assert radar.session == 0x01
+  xcp_cmds = {pkt[0] for addr, pkt, _ in radar.sent_frames if addr == tool.XCP_TX}
+  assert xcp_cmds <= {0xFF, 0xFE, 0xFD, 0xF8, 0xF7, 0xF4}
+  assert radar.safety_history[-1] == tool.SAFETY_SILENT
+
+
+def test_dump_resumes_and_reads_only_missing_pages(tmp_path, fast_reads):
+  out = tmp_path / "dump"
+  bad = DUMP_LO + tool.PAGE_SIZE
+  first = _dump(_dump_radar(drop_range=(bad + 0x100, bad + 0x180)), out)
+  assert first["complete"] is False
+  assert first["failed_pages"] == [hex(bad)]
+  assert first["pages_on_disk"] == DUMP_N - 1
+  assert first["image_path"] is None
+  manifest = json.loads((out / tool.DUMP_MANIFEST_NAME).read_text())
+  assert manifest["missing_pages"] == [hex(bad)] and manifest["complete"] is False
+
+  radar = _dump_radar()
+  second = _dump(radar, out, "--dump-verify", "0")
+  assert second["complete"] is True
+  assert second["pages_resumed"] == DUMP_N - 1 and second["pages_read"] == 1
+  read_pages = {int.from_bytes(pkt[4:8], "big") // tool.PAGE_SIZE * tool.PAGE_SIZE
+                for addr, pkt, _ in radar.sent_frames if addr == tool.XCP_TX and pkt[0] == 0xF4}
+  assert read_pages == {tool.FLASH_APP_LO, bad}  # banner + the one missing page
+  assert Path(second["image_path"]).read_bytes() == b"".join(_dump_pages()[a] for a in sorted(_dump_pages()))
+
+
+def test_dump_rereads_a_page_file_damaged_on_disk(tmp_path, fast_reads):
+  out = tmp_path / "dump"
+  _dump(_dump_radar(), out)
+  tool._dump_page_path(out, DUMP_LO).write_bytes(b"\x00" * tool.PAGE_SIZE)
+  res = _dump(_dump_radar(), out, "--dump-verify", "0")
+  assert res["pages_read"] == 1 and res["complete"] is True
+  assert tool._dump_page_path(out, DUMP_LO).read_bytes() == _dump_pages()[DUMP_LO]
+
+
+def test_dump_recovers_from_a_dropped_xcp_session(tmp_path, fast_reads):
+  # The radar drops the session part-way through the second page; the dump reconnects, unlocks and carries on.
+  radar = _dump_radar(xcp_reset_after_uploads=900)
+  res = _dump(radar, tmp_path / "dump")
+  assert res["complete"] is True and res["failed_pages"] == []
+  assert Path(res["image_path"]).read_bytes() == b"".join(_dump_pages()[a] for a in sorted(_dump_pages()))
+
+
+def test_dump_stops_when_the_link_is_dead_and_keeps_what_it_has(tmp_path, fast_reads):
+  out = tmp_path / "dump"
+  lo, n = 0x50000, 6
+  radar = _dump_radar(drop_upload_from=lo + tool.PAGE_SIZE)  # only the first page answers
+  res = _run(radar, ["--dump", "--dump-range", hex(lo), hex(lo + n * tool.PAGE_SIZE), "--dump-dir", str(out)])["dump"]
+  assert res["complete"] is False
+  assert res["pages_on_disk"] == 1
+  assert len(res["failed_pages"]) == tool.SURVEY_MAX_CONSECUTIVE_FAILED_PAGES  # did not grind through all 5
+  assert res["verified_pages"] == 0
+
+
+def test_dump_drops_a_page_that_reads_differently(tmp_path, fast_reads):
+  out = tmp_path / "dump"
+  radar = _dump_radar()
+  real_read = radar._read_flash
+  seen: set[int] = set()
+
+  def flaky(addr: int, sz: int) -> bytes:
+    data = real_read(addr, sz)
+    if addr == DUMP_LO + 2 * tool.PAGE_SIZE and addr not in seen:  # first read of this chunk is corrupt
+      seen.add(addr)
+      return bytes(b ^ 0xFF for b in data)
+    return data
+
+  radar._read_flash = flaky
+  res = _dump(radar, out)
+  bad = hex(DUMP_LO + 2 * tool.PAGE_SIZE)
+  assert res["verify_mismatches"] == [bad]
+  assert res["complete"] is False and res["image_path"] is None
+  assert not tool._dump_page_path(out, DUMP_LO + 2 * tool.PAGE_SIZE).exists()
+
+  again = _dump(radar, out)  # the dropped page is read again, correctly this time
+  assert again["complete"] is True and again["pages_read"] == 1
+
+
+def test_dump_refuses_a_directory_from_another_radar(tmp_path, fast_reads):
+  out = tmp_path / "dump"
+  _dump(_dump_radar(), out)
+  fd07 = bytearray(47)
+  fd07[6] = 1
+  other = _FakeRadar(fw="36802-TBA-A150", fd07=bytes(fd07), flash_pages=_dump_pages())
+  with pytest.raises(RuntimeError, match="holds a dump of"):
+    _dump(other, out)
+
+
+def test_dump_needs_xcp_enabled(tmp_path, fast_reads):
+  radar = _FakeRadar(fw="36802-TLA-A070", fd07=bytes(47))
+  with pytest.raises(RuntimeError, match="XCP CONNECT unavailable"):
+    _dump(radar, tmp_path / "dump")
+  assert radar.nvm_writes == 0
+
+
+def test_dump_default_range_is_the_whole_application_flash():
+  args = tool.parse_args(["--dump"])
+  assert tool.dump_range_from_args(args) == (tool.FLASH_APP_LO, tool.FLASH_APP_HI)
+
+
+@pytest.mark.parametrize("argv", [
+  ["--dump", "--dump-range", "0x2f000", "0x31000"],    # below application flash
+  ["--dump", "--dump-range", "0x17f000", "0x181000"],  # past the end
+  ["--dump", "--dump-range", "0x30010", "0x31000"],    # misaligned start
+  ["--dump", "--dump-range", "0x30000", "0x30800"],    # misaligned end
+  ["--dump", "--dump-range", "0x40000", "0x40000"],    # empty
+  ["--dump", "--dump-range", "zz", "0x31000"],         # not a number
+  ["--dump-range", "0x30000", "0x31000"],              # without --dump
+  ["--dump", "--enable"],                              # mutually exclusive with writes
+])
+def test_dump_rejects_bad_input(argv):
+  with pytest.raises(SystemExit):
+    tool.parse_args(argv)
