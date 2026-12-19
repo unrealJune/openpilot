@@ -57,6 +57,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"HardwareSerial", {PERSISTENT, STRING}},
     {"HasAcceptedTerms", {PERSISTENT, STRING, "0"}},
     {"HondaBoschLeadPolicy", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"HondaBoschLongTuning", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"HondaBoschRadarTracks", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"HondaBrakePIDParams", {PERSISTENT, FLOAT}},
     {"HondaCarGasScaleParams", {PERSISTENT, FLOAT}},

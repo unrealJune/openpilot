@@ -10,13 +10,14 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
-from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource, get_T_FOLLOW
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_bosch_a.planner_hook import BoschAPlanner
 
 A_CRUISE_MAX_VALS = [1.6, 1.2, 0.8, 0.6]
 A_CRUISE_MAX_BP = [0., 10.0, 25., 40.]
@@ -46,6 +47,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.CP = CP
     self.mpc = LongitudinalMpc(dt=dt)
     LongitudinalPlannerSP.__init__(self, self.CP, CP_SP, self.mpc)
+    # Honda Bosch-A longitudinal tuning (setting HondaBoschLongTuning, off by default); inactive on every other car
+    self.bosch_a = BoschAPlanner(CP, CP_SP, self.mpc, dt)
     self.fcw = False
     self.dt = dt
     self.accel_boost = AccelBoost()
@@ -100,7 +103,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.mpc.set_weights(prev_accel_constraint, personality=personality)
     if self.CP.openpilotLongitudinalControl:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
-      self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality)
+      radar_state = sm['radarState']
+      if self.bosch_a.active:
+        radar_state = self.bosch_a.before_mpc(sm, self.mpc, v_ego=v_ego, v_cruise=v_cruise,
+                                              max_accel=ACCEL_MAX if sm['selfdriveState'].experimentalMode else get_max_accel(v_ego))
+      self.mpc.update(sm['modelV2'], radar_state, personality=personality)
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
       self.mpc.update(None, sm['radarState'], personality=personality)
@@ -118,6 +125,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     a_prev = self.output_a_target
 
     action_t =  self.CP.longitudinalActuatorDelay + DT_MDL
+    if self.bosch_a.active:
+      action_t = self.bosch_a.action_t(self.CP.longitudinalActuatorDelay)
     output_a_target_mpc = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
                                               action_t=action_t)
     output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
@@ -131,13 +140,25 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
 
-    candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
+    lead_a = output_a_target_mpc
+    if self.bosch_a.active:  # shapes the lead MPC candidate only, never the cruise or e2e candidates
+      lead_a = self.bosch_a.lead(sm, target=output_a_target_mpc, v_ego=v_ego, stopping=output_should_stop_mpc,
+                                 reset_state=reset_state, fcw=self.fcw)
+    candidates = [(lead_a, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
     if sm['selfdriveState'].experimentalMode:
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
+    if self.bosch_a.active:
+      if self.bosch_a.engage_init(reset_state):
+        # while long is off, a_cruise starts the first engaged frame at min(aEgo, cruise target): lowers only
+        max_accel = ACCEL_MAX if sm['selfdriveState'].experimentalMode else get_max_accel(v_ego)
+        self.a_cruise = min(self.a_cruise, float(np.clip(v_cruise - self.v_desired_filter.x, a_cruise_min, max_accel)))
+      output_a_target, self.output_should_stop = self.bosch_a.finish(
+        sm, prev=a_prev, target=output_a_target, should_stop=self.output_should_stop, v_ego=v_ego, reset_state=reset_state,
+        fcw=self.fcw, follow_s=get_T_FOLLOW(personality))
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0

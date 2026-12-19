@@ -42,6 +42,12 @@ DESCRIPTIONS = {
     'when the camera agrees, and a vote against a contradicted camera speed. ' +
     'Needs the lead policy and the XCP refine setting on. Not road tested here. Applies on the next drive.'
   ),
+  'bosch_long_tuning': tr_noop(
+    'Use the Biscuit Labs gas and brake tuning for Honda Bosch cars with sunnypilot longitudinal control: the lead ' +
+    'path follows the driving model, gentler acceleration below the set speed, and smoother brake release. ' +
+    'With Radar Tracks and Lead Policy also on, it adds stock-like brake feel, a gentler brake onset, coasting ' +
+    'before braking, and a hold inside the stopping gap. Off by default. Takes effect on the next drive.'
+  ),
 }
 
 
@@ -96,8 +102,16 @@ class HondaSettings(BrandSettings):
                        ui_state.params.get_bool("HondaXcpRadarRefine")),
     )
 
+    self.bosch_long_tuning = toggle_item_sp(
+      lambda: tr("Bosch: Longitudinal Tuning (Alpha)"),
+      description=lambda: tr(DESCRIPTIONS["bosch_long_tuning"]),
+      initial_state=ui_state.params.get_bool("HondaBoschLongTuning"),
+      callback=self._on_bosch_long_tuning,
+      enabled=lambda: not ui_state.engaged,
+    )
+
     self.items = [self.enforce_stock_longitudinal, self.bosch_radar_tracks, self.xcp_radar, self.xcp_radar_refine,
-                  self.bosch_lead_policy, self.xcp_lead_rules]
+                  self.bosch_lead_policy, self.xcp_lead_rules, self.bosch_long_tuning]
 
   def _request_onroad_cycle(self):
     # Bosch (alphaLongitudinalAvailable): the CarController applies the change through an onroad cycle
@@ -169,6 +183,9 @@ class HondaSettings(BrandSettings):
   def _on_xcp_lead_rules(self, state: bool):
     self._confirm_then_set(self.xcp_lead_rules, "HondaXcpLeadRules", state)
 
+  def _on_bosch_long_tuning(self, state: bool):
+    self._confirm_then_set(self.bosch_long_tuning, "HondaBoschLongTuning", state)
+
   def _on_xcp_radar(self, state: bool):
     ui_state.params.put_bool("HondaXcpRadar", state)
     if not state:
@@ -196,3 +213,4 @@ class HondaSettings(BrandSettings):
     self.xcp_radar_refine.set_visible(bosch_radar)
     self.bosch_lead_policy.set_visible(bosch_radar)
     self.xcp_lead_rules.set_visible(bosch_radar)
+    self.bosch_long_tuning.set_visible(bosch_radar)

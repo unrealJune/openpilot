@@ -8,6 +8,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.lib.ldw import LaneDepartureWarning
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
 import openpilot.cereal.messaging as messaging
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_bosch_a.planner_hook import OPTIONAL_SERVICES as BOSCH_A_OPTIONAL_SERVICES
 
 
 def main():
@@ -28,8 +29,11 @@ def main():
   ldw = LaneDepartureWarning()
   longitudinal_planner = LongitudinalPlanner(CP, CP_SP)
   pm = messaging.PubMaster(['longitudinalPlan', 'driverAssistance', 'longitudinalPlanSP'])
+  if longitudinal_planner.bosch_a.active:
+    ignore_services += list(BOSCH_A_OPTIONAL_SERVICES)
   sm = messaging.SubMaster(['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'vehicleParameters',
-                            'liveMapDataSP', 'carStateSP', 'selfdriveStateSP', gps_location_service],
+                            'liveMapDataSP', 'carStateSP', 'selfdriveStateSP', gps_location_service] +
+                           (list(BOSCH_A_OPTIONAL_SERVICES) if longitudinal_planner.bosch_a.active else []),
                            poll='modelV2', ignore_alive=ignore_services, ignore_avg_freq=ignore_services, ignore_valid=ignore_services)
 
   while True:
