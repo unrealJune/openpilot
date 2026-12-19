@@ -154,6 +154,10 @@ def replay_route(segments: list[tuple[int, str]], config: str) -> list[dict]:
   v_ego = 0.0
   long_active = False
   last_seg = None
+
+  def replay_now() -> float:
+    return sm.now  # the current ReplaySM: it is replaced across a missing segment
+
   for seg, path in segments:
     if last_seg is not None and seg != last_seg + 1:
       rd = None  # a missing segment: radard state does not carry across
@@ -181,7 +185,7 @@ def replay_route(segments: list[tuple[int, str]], config: str) -> list[dict]:
       if rd is None:
         rd = radard.honda_radard(ReplayParams(CONFIGS[config]), CP, CP_SP)
         if rd.xcp_refiner is not None:
-          rd.xcp_refiner._monotonic = lambda: sm.now
+          rd.xcp_refiner._monotonic = replay_now
       rr = sm['radarTracks']
       if rd.xcp_refiner is not None:
         rr = rd.xcp_refiner.update(sm, rr)
