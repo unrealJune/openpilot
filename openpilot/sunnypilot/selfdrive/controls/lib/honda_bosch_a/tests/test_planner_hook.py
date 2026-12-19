@@ -237,3 +237,18 @@ def test_plannerd_subscribes_to_the_raw_tracks_only_as_optional():
   assert planner_hook.OPTIONAL_SERVICES == ('radarTracks',)
   src = open(longitudinal_planner.__file__.replace('lib/longitudinal_planner.py', 'plannerd.py')).read()
   assert 'ignore_services += list(BOSCH_A_OPTIONAL_SERVICES)' in src
+
+
+@pytest.mark.parametrize('settings', [{}, {gate.LONG_TUNING_KEY: True}, ALL_ON])
+def test_should_stop_clears_once_the_car_is_moving(settings):
+  """Drive 00000006--aae40485f8 (tuning on): shouldStop was set on every frame of a 12 min drive, so longcontrol never
+  left 'stopping'. The planner fed its own debounced output_should_stop back in, which restarted the debounce."""
+  p = planner(**settings)
+  for frame in range(4):  # stopped: the frame-0 engage reset, then should-stop frames
+    p.update(submaster(frame, v_ego=0.05 * frame, d0=60.0))
+  assert p.output_should_stop
+  stops = []
+  for frame in range(1, 9):
+    p.update(submaster(frame, v_ego=10.0 + 0.05 * frame, d0=60.0))
+    stops.append(bool(p.output_should_stop))
+  assert stops[2:] == [False] * 6, stops  # released once the 0.1 s debounce has run out

@@ -150,15 +150,17 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
-    self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
+    # output_should_stop is a debounced property on this fork: assign it once a frame, never feed its own value back in
+    output_should_stop = any(should_stop for _, _, should_stop in candidates)
     if self.bosch_a.active:
       if self.bosch_a.engage_init(reset_state):
         # while long is off, a_cruise starts the first engaged frame at min(aEgo, cruise target): lowers only
         max_accel = ACCEL_MAX if sm['selfdriveState'].experimentalMode else get_max_accel(v_ego)
         self.a_cruise = min(self.a_cruise, float(np.clip(v_cruise - self.v_desired_filter.x, a_cruise_min, max_accel)))
-      output_a_target, self.output_should_stop = self.bosch_a.finish(
-        sm, prev=a_prev, target=output_a_target, should_stop=self.output_should_stop, v_ego=v_ego, reset_state=reset_state,
+      output_a_target, output_should_stop = self.bosch_a.finish(
+        sm, prev=a_prev, target=output_a_target, should_stop=output_should_stop, v_ego=v_ego, reset_state=reset_state,
         fcw=self.fcw, follow_s=get_T_FOLLOW(personality))
+    self.output_should_stop = output_should_stop
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
