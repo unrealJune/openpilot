@@ -399,6 +399,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"HondaXcpAebProbe", {PERSISTENT, BOOL, "0"}},
     {"HondaXcpLeadRules", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"HondaXcpRadar", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"HondaXcpRadarListen", {PERSISTENT, BOOL, "0"}},
     {"HondaXcpRadarRefine", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"HyundaiLongitudinalTuning", {PERSISTENT | BACKUP, INT, "0"}},
     {"SubaruStopAndGo", {PERSISTENT | BACKUP, BOOL, "0"}},

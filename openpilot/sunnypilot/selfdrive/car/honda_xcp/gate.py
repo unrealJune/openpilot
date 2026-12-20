@@ -23,6 +23,15 @@ One debug setting, with no toggle in the UI:
   adds it to the 20 Hz log event. Read only, nothing uses it for control. Needs HondaXcpRadar and a radar
   firmware whose address is known. Set it with: echo -n 1 > /data/params/d/HondaXcpAebProbe
 
+One setting that makes xcpd write to the radar, with no toggle in the UI:
+
+- HondaXcpRadarListen: openpilot longitudinal silences the radar (UDS 28 83 03), which on this firmware also stops
+  its CAN receive, so it never hears the engine start or the car's speed again: no targets if the engine was off
+  at that moment, and moving leads labelled stationary. With this on, xcpd turns the radar's receive group back on
+  with one byte written to RAM over XCP; transmit stays off, and an ignition cycle undoes it. Needs HondaXcpRadar,
+  a radar firmware whose addresses are known (36802-TGV-A060), and a panda safety build that lets the two write
+  frames through. Set it with: echo -n 1 > /data/params/d/HondaXcpRadarListen
+
 The radar only answers XCP after its enable flag has been set once, parked, with enable_bosch_a_xcp.py.
 """
 from opendbc.car.honda.values import HondaFlags
@@ -34,6 +43,7 @@ REFINE_KEY = "HondaXcpRadarRefine"
 LEAD_POLICY_KEY = "HondaBoschLeadPolicy"
 XCP_LEAD_RULES_KEY = "HondaXcpLeadRules"
 AEB_PROBE_KEY = "HondaXcpAebProbe"
+RX_LISTEN_KEY = "HondaXcpRadarListen"
 
 
 def supported(CP) -> bool:
@@ -60,6 +70,14 @@ def aeb_probe_wanted(params, CP) -> bool:
   """xcpd's gate for the debug AEB state probe."""
   try:
     return xcpd_enabled(params, CP) and bool(params.get_bool(AEB_PROBE_KEY))
+  except Exception:
+    return False
+
+
+def rx_listen_wanted(params, CP) -> bool:
+  """xcpd's gate for turning a silenced radar's receive group back on (a one-byte RAM write over XCP)."""
+  try:
+    return xcpd_enabled(params, CP) and bool(params.get_bool(RX_LISTEN_KEY))
   except Exception:
     return False
 
