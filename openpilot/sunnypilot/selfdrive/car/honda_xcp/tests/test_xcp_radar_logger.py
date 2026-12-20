@@ -2643,10 +2643,15 @@ def _tgv_cp():
   return SimpleNamespace(brand="honda", flags=int(HondaFlags.BOSCH), passive=False, carFw=[fw])
 
 
+_AEB_EXTRA_RAM = {0x4001CBA4: bytes([0x04]), 0x4002D4C0: bytes([0, 0, 0, 0, 0, 0, 2]), 0x4001C3B8: bytes([0x80, 0x00]),
+                  0x4001C54C: bytes([0xA0, 0x12, 0x34])}
+
+
 def _run_aeb_probe(logger, ram, tx_out, t, steps, refuse_probe=False):
   """Drive the logger for `steps` 20 ms round trips. Returns (end time, probe reads as (offset, size), track reads)."""
   base = xcp_mod._ARRAY_B_LAYOUT_BY_FW["36802-TGV-A060"].tx_out_base
   probe_reads, track_reads = [], 0
+  extra_reads = logger.__dict__.setdefault("_test_extra_reads", [])
   for _ in range(steps):
     sends = logger.next_can_sends(t)
     if sends:
@@ -2656,6 +2661,10 @@ def _run_aeb_probe(logger, ram, tx_out, t, steps, refuse_probe=False):
       if base <= addr < base + len(tx_out):
         probe_reads.append((addr - base, sz))
         rep = b"\xFE\x22" if refuse_probe else b"\xFF" + bytes(tx_out[addr - base : addr - base + sz])
+      elif addr in _AEB_EXTRA_RAM:
+        assert sz == len(_AEB_EXTRA_RAM[addr])
+        extra_reads.append(addr)
+        rep = b"\xFF" + _AEB_EXTRA_RAM[addr]
       else:
         off = addr - logger._rec0
         assert 0 <= off < NUM_SLOTS * STRIDE, f"unexpected read {addr:#x}"
@@ -2686,7 +2695,8 @@ def test_aeb_probe_reads_and_decodes_the_tx_output_struct(monkeypatch):
 
   assert set(probe_reads) == {(0x08, 6), (0x38, 7), (0x40, 4)}
   assert 9 * 3 <= len(probe_reads) <= 11 * 3      # 5 rounds/s
-  assert track_reads >= 60                        # the track scheduler keeps most of the budget
+  assert track_reads >= 30                        # the track scheduler keeps going alongside the probe
+  assert set(logger._test_extra_reads) == set(_AEB_EXTRA_RAM) and 9 * 4 <= len(logger._test_extra_reads) <= 11 * 4
   ap = rows[-1]["aeb_probe"]
   assert ap["base"] == "0x4003e7dc"
   assert (ap["gas_raw"], ap["accel_raw"]) == (0x0123, -250)
@@ -2694,6 +2704,8 @@ def test_aeb_probe_reads_and_decodes_the_tx_output_struct(monkeypatch):
   assert (ap["control_on"], ap["acc_faulted"]) == (2, 1)
   assert (ap["aeb_braking"], ap["aeb_prepare"]) == (5, 1)
   assert ap["f40_raw"] == tx_out[0x40:0x44].hex()
+  assert (ap["aeb_inhibit"], ap["aeb_fsm_state"], ap["acc_fault_status"], ap["aeb_out_state"]) == (1, 2, 0x8000, 5)
+  assert (ap["inh_raw"], ap["out_raw"]) == ("04", "a01234")
   assert ap["last_err"] is None and ap["timeouts"] == 0
   assert min(ap["cmd_ns"], ap["f38_ns"], ap["f40_ns"]) > 0
 

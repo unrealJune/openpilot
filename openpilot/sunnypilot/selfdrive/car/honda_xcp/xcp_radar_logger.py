@@ -178,7 +178,8 @@ WAYB_OUT18_SCAN_PER_ROUND = 4
 # fields of that struct so they can be compared with the frame on the bus, and watched while the radar is
 # silenced. Read only. Offsets and bit positions are from the 0x1DF packer in 36802-TGV-A060 (flash 0xe6398),
 # static analysis only: not yet checked against the bus.
-# One round is three reads, so 5 rounds/s takes about 15 reads/s from the track scheduler.
+# One round is three reads plus the firmware's extra reads (seven in all on TGV-A060), so 5 rounds/s takes
+# about 35 reads/s from the track scheduler.
 AEB_PROBE_INTERVAL_NS = 200_000_000
 AEB_PROBE_MAX_ERRORS = 3  # 0xFE answers before the probe turns itself off for the rest of the drive
 AEB_PROBE_READS = (
@@ -198,6 +199,7 @@ class _ArrayBLayout:
   wayb_out18_base: int
   wayb_p_base: int
   tx_out_base: int | None = None  # the struct the radar packs 0x1DF from (AEB probe); None = not known for this FW
+  aeb_extra_reads: tuple = ()     # more AEB probe reads at absolute addresses: (tag, address, size)
 
 
 # Two Honda Bosch-A Array B record families (verified via PowerPC VLE disassembly):
@@ -286,6 +288,13 @@ _ARRAY_B_LAYOUT_BY_FW: dict[str, _ArrayBLayout] = {
   "36802-TGV-A060": _ArrayBLayout(
     0x400381AC, 0x400381BC, 16, 22, WAYB_DEFAULT_T1_BASE, WAYB_DEFAULT_OUT18_BASE, WAYB_DEFAULT_P_BASE,
     tx_out_base=0x4003E7DC,
+    # The AEB brake-request stage (flash 0x7bada/0x7b2ba), from static analysis only:
+    #   inh: byte whose bit 2 blocks AEB brake requests (checked at 0x7b938, set through a table built at 0x86d1c)
+    #   fsm: the stage's own struct; byte +6 is its state (0 idle, 1 requesting, 2 blocked/cooldown, 10 aborted)
+    #   flt: status word the ACC-faulted bit of 0x1DF is derived from (bit 15, read at 0xf92xx)
+    #   out: the stage's output; top 3 bits are the brake state that becomes AEB_BRAKING/AEB_PREPARE
+    aeb_extra_reads=(("aeb:inh", 0x4001CBA4, 1), ("aeb:fsm", 0x4002D4C0, 7), ("aeb:flt", 0x4001C3B8, 2),
+                     ("aeb:out", 0x4001C54C, 3)),
   ),
   "36802-TNY-A030": _ArrayBLayout(
     0x400360FC, 0x4003610C, 16, 22, WAYB_DEFAULT_T1_BASE, WAYB_DEFAULT_OUT18_BASE, WAYB_DEFAULT_P_BASE,
@@ -569,6 +578,7 @@ class XcpRadarLogger:
       except Exception:
         probe_aeb = False
     self._aeb_probe_enabled = bool(probe_aeb) and self._aeb_base is not None
+    self._aeb_extra_reads: tuple = tuple(resolved_layout.aeb_extra_reads) if resolved_layout is not None else ()
     self._aeb_queue: deque[tuple[str, int, int]] = deque()
     self._aeb_last_round_ns = 0
     self._aeb_errors = 0
@@ -714,6 +724,12 @@ class XcpRadarLogger:
       "acc_faulted": None,
       "aeb_prepare": None,
       "aeb_braking": None,
+      "inh_ns": 0, "fsm_ns": 0, "flt_ns": 0, "out_ns": 0,
+      "inh_raw": None, "fsm_raw": None, "flt_raw": None, "out_raw": None,
+      "aeb_inhibit": None,     # 1 = the radar is blocking its own AEB brake requests
+      "aeb_fsm_state": None,
+      "acc_fault_status": None,
+      "aeb_out_state": None,
       "timeouts": 0,
       "last_err": None,
       "last_err_addr": None,
@@ -743,6 +759,14 @@ class XcpRadarLogger:
       w = int.from_bytes(b[0:4], "big")
       st["aeb_braking"] = (w >> 23) & 7
       st["aeb_prepare"] = (w >> 16) & 1
+    elif name == "inh":
+      st["aeb_inhibit"] = (b[0] >> 2) & 1
+    elif name == "fsm":
+      st["aeb_fsm_state"] = b[6]
+    elif name == "flt":
+      st["acc_fault_status"] = int.from_bytes(b[0:2], "big")
+    elif name == "out":
+      st["aeb_out_state"] = b[0] >> 5
 
   def _next_aeb_task_locked(self, now_ns: int, exclude: frozenset = frozenset()) -> tuple[str, int, int] | None:
     if not self._aeb_probe_enabled:
@@ -752,6 +776,7 @@ class XcpRadarLogger:
         return None
       self._aeb_last_round_ns = now_ns
       self._aeb_queue.extend((tag, self._aeb_base + off, size) for tag, off, size in AEB_PROBE_READS)
+      self._aeb_queue.extend(self._aeb_extra_reads)
     if self._aeb_queue[0][1] in exclude:
       return None
     return self._aeb_queue.popleft()
