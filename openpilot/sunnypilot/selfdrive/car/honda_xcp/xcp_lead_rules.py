@@ -300,7 +300,8 @@ class LeadPolicyMixin:
         and (kin_poll_ts_int - track.xcp_last_kin_ts_ns) >= int(R.XCP_ASSIST_KF_MAX_DT_S * 1e9)
       )
       if handoff:
-        init_a = float(track.base_kf.x[R.ACCEL][0]) if track.cnt > 0 else 0.0
+        # anchor only: the bank track's own accel (a newborn's settling speed reads as hard braking) never seeds the XCP filter
+        init_a = float(track.base_kf.x[R.ACCEL][0]) if (track.cnt > 0 and not R.XCP_ANCHOR_ONLY) else 0.0
         track.xcp_var_kf.reset(v_lead_raw, init_a)
         track.kf.set_x([[float(v_lead_raw)], [init_a]])
         track.xcp_slot_key = slot_key
@@ -350,6 +351,7 @@ class LeadPolicyMixin:
       if R.XCP_R3_HOLD and just_lost:
         # R3: pairing just dropped; start the hold from the last radar ground speed
         track.xcp_hold_vlead = float(track.xcp_v_lead)
+        track.xcp_hold_d = float(track.dRel)
         track.xcp_hold_age = 0.0
         track.xcp_active = False
         track.last_xcp_match = None
@@ -359,17 +361,25 @@ class LeadPolicyMixin:
         track.xcp_dv_onset_ns = 0
         track.xcp_kin_sig = None
         track.xcp_last_kin_ts_ns = 0
-      in_hold = R.XCP_R3_HOLD and 0.0 <= track.xcp_hold_age < R.XCP_R3_HOLD_S + R.XCP_R3_RAMP_S
+      # anchor only: the hold lasts XCP_ANCHOR_HOLD_S and the track stays the lead for it (leads()); the bank accel is not used
+      hold_s = R.XCP_ANCHOR_HOLD_S if R.XCP_ANCHOR_ONLY else R.XCP_R3_HOLD_S
+      in_hold = R.XCP_R3_HOLD and 0.0 <= track.xcp_hold_age < hold_s + R.XCP_R3_RAMP_S
       if in_hold:
-        if track.xcp_hold_age < R.XCP_R3_HOLD_S:
+        if track.xcp_hold_age < hold_s:
           v_lead_eff = track.xcp_hold_vlead
         else:
-          frac = (track.xcp_hold_age - R.XCP_R3_HOLD_S) / R.XCP_R3_RAMP_S
+          frac = (track.xcp_hold_age - hold_s) / R.XCP_R3_RAMP_S
           v_lead_eff = track.xcp_hold_vlead * (1.0 - frac) + v_lead_base * frac
         a_base = float(track.base_kf.x[R.ACCEL][0]) if track.base_cnt > 0 else 0.0
+        d_hold = float(point.dRel)
+        if R.XCP_ANCHOR_ONLY and track.xcp_hold_age < hold_s:
+          # the bank track's accel and range are not used: the range is the last XCP range moved on by the held speed
+          a_base = 0.0
+          track.xcp_hold_d = max(0.0, track.xcp_hold_d + (v_lead_eff - float(radar.v_ego_hist[0])) * R.DT_MDL)
+          d_hold = track.xcp_hold_d
         track.kf.set_x([[float(v_lead_eff)], [a_base]])
-        track.update(point.dRel, point.yRel, v_lead_eff - float(radar.v_ego_hist[0]), v_lead_eff,
-                     measured_base, False, count=measured_base)
+        track.update(d_hold, point.yRel, v_lead_eff - float(radar.v_ego_hist[0]), v_lead_eff,
+                     measured_base, False, count=measured_base, hist_d_rel=point.dRel)
         track.xcp_hold_age += R.DT_MDL
       else:
         track.xcp_hold_age = -1.0
@@ -430,7 +440,8 @@ class LeadPolicyMixin:
         else lead
         for index, lead in enumerate(output)
       ]
-    if self.xcp_assist and R.XCP_LEAD_POLICY and R.XCP_R3_CAP_OFF:
+    # anchor only: no cap by the bank track's speed; a hold the camera reads as more closing is ended in leads() instead
+    if self.xcp_assist and R.XCP_LEAD_POLICY and R.XCP_R3_CAP_OFF and not R.XCP_ANCHOR_ONLY:
       # R3 cap: in the hold/ramp the published value never ends up LESS closing than the assist-off
       # value; a more-closing off value applies at once. Needs R4's shadow (warmed only while XCP_R4_OFF_FALLBACK
       # is on; with it off _shadow_published stays None and this is a no-op).

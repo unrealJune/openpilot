@@ -195,6 +195,9 @@ def _snapshot_from_xcp_radar_msg(x: Any, snap_ts_ns: int) -> dict[str, Any]:
   for s in getattr(x, "targets", ()) or ():
     if str(s.stage) != "measured" or bool(s.ghost) or int(s.latUpdatedNs) <= 0:
       continue
+    # an emptied radar slot (range, speed and accel all exactly zero) is not a target; the logger drops these too
+    if float(s.dRelM) == 0.0 and float(s.vRelMps) == 0.0 and float(s.axMps2) == 0.0:
+      continue
     op_tid_raw = int(s.opTrackId)
     op_tid = op_tid_raw if op_tid_raw >= 0 else None
     entry = {
@@ -352,6 +355,25 @@ XCP_LOW_SIDE_MODEL_D_FRAC = 0.2       # T1b: model lead range (x - RADAR_TO_CAME
 XCP_EB1_KEEP_NEARER = True          # EB1: the vision-nearer release does not apply while XCP is no farther than the camera point (it only ever
                                     #     dropped a MORE closing source there; a replayed hard-braking lead lost its pairing 5.4 s before the bookmark)
 XCP_LOW_SIDE_MAX_D_M = 70.0         # T1: ... only for list points at or inside this range (slowdowns the list never confirmed: 10 -> 3 episodes)
+XCP_LOW_SIDE_MODEL_FAR = True       # T1c: the model-witnessed allowance (T1b) also applies beyond XCP_LOW_SIDE_MAX_D_M; unwitnessed T1 does not.
+                                    #     Drive 0000001b t=723.4-725.2 s (road, 2026-12-20): closing at 12 m/s on a lead first listed at 93 m, the
+                                    #     newborn list point read -6..-8.6 m/s for 1.8 s while XCP (same range within 3 m, same lane) read -12.3..-10.5
+                                    #     and the model lead -10; XCP was refused on speed alone, the lead was published 4-6 m/s too fast and the
+                                    #     braking came late (peak -2.25 m/s2). Replay only; not yet driven.
+XCP_HIGH_SIDE_NEWBORN = True        # T1d: a list point younger than XCP_HIGH_SIDE_NEWBORN_S that reads MORE closing than a radar target at the same
+                                    #     place may still pair, up to XCP_HIGH_SIDE_NEWBORN_MAX_DV_MPS apart. A newborn list point's speed is an
+                                    #     estimate that takes 2-3.5 s to settle; the radar's is a Doppler measurement. Drive 0000001b t=446 s (road,
+                                    #     2026-12-20): list point born at -7.3 m/s and settled to -1.4 over 3.5 s, XCP at the same range (within 4 m)
+                                    #     and lane read -2.5..-0.8 throughout; XCP was refused on speed, the lead was published 4 m/s too slow and the
+                                    #     car braked -0.56 m/s2 for a lead it was barely closing on. Not applied when the list point itself is urgent
+                                    #     (range < XCP_HIGH_SIDE_URGENT_D_M or TTC < XCP_HIGH_SIDE_URGENT_TTC_S): there the more closing reading wins,
+                                    #     as before. Cost: a newborn list point that is right about a closing lead, paired with a radar target that
+                                    #     is a different, slower-closing object within the range/lateral gates, is published at the radar's speed
+                                    #     for up to XCP_HIGH_SIDE_NEWBORN_S. Replay only; not yet driven.
+XCP_HIGH_SIDE_NEWBORN_S = 4.0         # drive 0000001b: list-vs-XCP speed gaps over 3 m/s are seen up to about 4 s after a list point is born
+XCP_HIGH_SIDE_NEWBORN_MAX_DV_MPS = 6.0
+XCP_HIGH_SIDE_URGENT_D_M = 30.0
+XCP_HIGH_SIDE_URGENT_TTC_S = 4.0
 XCP_LEAD_SPEED_FLOOR = True         # T2: a paired lead's ground speed is not published below min(0, measured list ground speed)
                                     #     (negative lead speed at the end of stops: 6 of 6 events on 2026-12-11 down to <= 0.6 s below -0.5 m/s)
 # --- Bosch hold: keep leadOne for a short time when the vision gate drops a list lead but the same
@@ -412,6 +434,25 @@ def arm_lead_policy(on: bool) -> None:
   XCP_LEAD_POLICY = bool(on)
 
 
+# Anchor-only leads (HondaXcpAnchorOnly, armed at start-up by arm_anchor_only): the object bank track only says WHICH car is
+# the lead. It is published only while an XCP target is paired to it; an unpaired bank track is never the lead and the camera
+# lead is used instead. Drive 0000001b: every false "lead braking hard" reading came from an unpaired bank track's own speed.
+# Drive 0000001c (snow, radar reported no targets): the unpaired bank track was the lead all drive and braked hard on its jitter.
+XCP_ANCHOR_ONLY: bool = False
+# Anchor only: seconds a bank track stays the lead on its last radar ground speed after its XCP pairing drops. Most pairing
+# gaps are short (drive 0000001b: 41 of 62 under 1 s, 52 of 62 back on the same track), and each one was a radar -> camera ->
+# radar flip of the lead.
+XCP_ANCHOR_HOLD_S = 1.0
+# ... and the hold ends at once when a camera lead reads this much slower (ground speed) than the held radar speed: the
+# camera, not the bank track, is what bounds a held speed that may have gone stale on a braking lead.
+XCP_ANCHOR_HOLD_CAM_DV_MPS = 1.5
+
+
+def arm_anchor_only(on: bool) -> None:
+  global XCP_ANCHOR_ONLY
+  XCP_ANCHOR_ONLY = bool(on)
+
+
 def _xcp_target_qualifies(t: dict[str, Any], point, v_ego: float, **kw) -> tuple[bool, float]:
   """Policy on: R2/T1 gate first; if it rejects, exactly the policy-off gate (R2 only ever adds pairings, never removes one)."""
   ok = _xcp_qualifies(t, point, v_ego, **kw)
@@ -432,6 +473,7 @@ def _xcp_qualifies(
   pure_off: bool = False,
   prev_v: float | None = None,
   model_leads: list[tuple[float, float]] | None = None,
+  newborn: bool = False,
 ) -> tuple[bool, float]:
   """Check XCP Array B assist gates, lateral validity, track ID, and range/velocity consistency."""
   if t.get("stage") != "measured":
@@ -468,8 +510,11 @@ def _xcp_qualifies(
   pd = float(point.dRel)
   py = float(point.yRel)
   pv = float(point.vRel)
-  low_side_dv = XCP_LOW_SIDE_MAX_DV_MPS if (XCP_LEAD_POLICY and XCP_LEAD_TWEAKS and not pure_off and pd <= XCP_LOW_SIDE_MAX_D_M) else 0.0
-  if low_side_dv > 0.0 and XCP_LOW_SIDE_MODEL_MAX_DV_MPS > low_side_dv and model_leads and xv < pv - low_side_dv:
+  tweaks = XCP_LEAD_POLICY and XCP_LEAD_TWEAKS and not pure_off
+  low_side_dv = XCP_LOW_SIDE_MAX_DV_MPS if (tweaks and pd <= XCP_LOW_SIDE_MAX_D_M) else 0.0
+  # T1c: beyond XCP_LOW_SIDE_MAX_D_M the unwitnessed allowance stays 0; the model-witnessed test below starts from the plain speed gate
+  witness_from = low_side_dv if low_side_dv > 0.0 else (XCP_ASSIST_MAX_DV_MPS if (tweaks and XCP_LOW_SIDE_MODEL_FAR) else math.inf)
+  if XCP_LOW_SIDE_MODEL_MAX_DV_MPS > witness_from and model_leads and xv < pv - witness_from:
     # T1b: XCP reads far more closing than the list point; allow it only when a confident model lead near the XCP range also reads more
     # closing than the list point and XCP does not read much more closing than that model lead (never adds a pairing that adds less closing)
     tol_d = max(10.0, XCP_LOW_SIDE_MODEL_D_FRAC * xd)
@@ -477,6 +522,12 @@ def _xcp_qualifies(
       if abs(md - xd) <= tol_d and mv <= pv - XCP_LOW_SIDE_MODEL_MARGIN_MPS and xv >= mv - XCP_LOW_SIDE_MODEL_XCP_TOL_MPS:
         low_side_dv = XCP_LOW_SIDE_MODEL_MAX_DV_MPS
         break
+  # T1d: a newborn list point reading more closing than the radar target, and not itself urgent
+  high_side_dv = 0.0
+  if tweaks and XCP_HIGH_SIDE_NEWBORN and newborn and xv > pv:
+    urgent = pd < XCP_HIGH_SIDE_URGENT_D_M or (pv < 0.0 and pd < XCP_HIGH_SIDE_URGENT_TTC_S * -pv)
+    if not urgent:
+      high_side_dv = XCP_HIGH_SIDE_NEWBORN_MAX_DV_MPS
   dy = abs(xy - py)
   # already locked on this target: exit thresholds (hysteresis, entry thresholds unchanged). hyst_release=None: instant camera-point release (>5 m nearer);
   # the caller (RadarD.update_tracks) passes the persistent camera/vision release decision instead
@@ -511,7 +562,8 @@ def _xcp_qualifies(
     far_ok = (
       XCP_R2_FAR_CLUSTER
       and XCP_R2_FAR_LO_M <= dd_cam <= XCP_R2_FAR_HI_M
-      and (abs(xv - (pv if prev_v is None else prev_v)) <= XCP_R2_FAR_MAX_DV or (low_side_dv > 0.0 and 0.0 < (pv - xv) <= low_side_dv))
+      and (abs(xv - (pv if prev_v is None else prev_v)) <= XCP_R2_FAR_MAX_DV or (low_side_dv > 0.0 and 0.0 < (pv - xv) <= low_side_dv)
+           or (high_side_dv > 0.0 and 0.0 < (xv - pv) <= high_side_dv))
     )
     if not (near_ok or far_ok):
       return False, math.inf
@@ -570,7 +622,7 @@ def _xcp_qualifies(
       return False, math.inf
   elif glitch:
     pass
-  elif dv > (low_side_dv if (low_side_dv > 0.0 and xv < pv) else XCP_ASSIST_MAX_DV_MPS):
+  elif dv > (low_side_dv if (low_side_dv > 0.0 and xv < pv) else high_side_dv if (high_side_dv > 0.0 and xv > pv) else XCP_ASSIST_MAX_DV_MPS):
     return False, math.inf
   return True, dd * dd + (2.0 * dy) ** 2 + (0.5 * dv) ** 2
 
@@ -708,6 +760,7 @@ class Track:
     self.xcp_v_lead: float = float(v_lead)
     self.xcp_hold_vlead: float = float(v_lead)   # R3: the radar ground speed held after pairing loss
     self.xcp_hold_age: float = -1.0              # R3: s since pairing loss; -1 = not in a hold
+    self.xcp_hold_d: float = 0.0                 # anchor only: the range carried through the hold (last XCP range, moved by the held speed)
     self.xcp_speed_applied: bool = False         # this cycle the radar dictated the published speed
     self.xcp_publishing_fallback: bool = False   # this cycle the published speed is the camera fallback
     self.cam_vrel: float = 0.0                   # R4: the raw camera point vRel this cycle (the off path's vRel)
@@ -1596,6 +1649,7 @@ class BoschALeadPolicy(LeadPolicyMixin):
     vision_ds: list[float] | None = None,
     prev_vs: dict[int, float] | None = None,
     model_leads: list[tuple[float, float]] | None = None,
+    newborn_ids: set[int] | None = None,
   ) -> dict[int, dict[str, Any]]:
     if xcp_snapshot is None or not points:
       return {}
@@ -1634,6 +1688,7 @@ class BoschALeadPolicy(LeadPolicyMixin):
           refuse_key=refuse_keys.get(identifier) if refuse_keys else None, prev_v=prev_vs.get(identifier) if prev_vs else None,
           dv_grace=bool(dv_grace_ids) and identifier in dv_grace_ids,
           model_leads=model_leads,
+          newborn=bool(newborn_ids) and identifier in newborn_ids,
         )
         if (
           not ok
@@ -1789,11 +1844,16 @@ class BoschALeadPolicy(LeadPolicyMixin):
       and now_ns - tr.xcp_lock_ns >= XCP_ASSIST_GLITCH_LOCK_S * 1e9
       and (tr.xcp_dv_onset_ns == 0 or now_ns - tr.xcp_dv_onset_ns <= XCP_ASSIST_GLITCH_HOLD_S * 1e9)
     }
+    # T1d: list points whose track is younger than XCP_HIGH_SIDE_NEWBORN_S (a point with no track yet is new this cycle)
+    newborn_ids = {
+      ident for ident in points
+      if ident not in self.tracks or self.tracks[ident].age_cycles * DT_MDL <= XCP_HIGH_SIDE_NEWBORN_S
+    }
     matches = (
       self._match_xcp_targets_one_to_one(
         points, xcp_snapshot, self.v_ego, locked_slot_keys=locked_slot_keys, release_ids=release_ids, refuse_keys=refuse_keys,
         dv_grace_ids=dv_grace_ids, link_keep_ids=link_keep_ids, vision_ds=vision_ds,
-        prev_vs=self._lead_policy_prev_vs(), model_leads=model_leads,
+        prev_vs=self._lead_policy_prev_vs(), model_leads=model_leads, newborn_ids=newborn_ids,
       )
       if xcp_snapshot is not None
       else {}
@@ -1954,11 +2014,17 @@ class BoschALeadPolicy(LeadPolicyMixin):
     for index in range(2):
       self._update_honda_bosch_a_preferred_staleness(index, leads[index], radar.lead_prob_filters[index].x)
       self.camera_ranges[index].append(float(leads[index].x[0]) if leads[index].prob >= CAMERA_PROB_MIN else math.nan)
+    lead_candidates = self.tracks
+    if self.xcp_assist and XCP_ANCHOR_ONLY:
+      cam_vleads = [self.v_ego + float(ld.v[0]) - model_v_ego for ld in leads if float(ld.prob) >= CAMERA_PROB_MIN]
+      cam_floor = min(cam_vleads) + XCP_ANCHOR_HOLD_CAM_DV_MPS if cam_vleads else -math.inf
+      lead_candidates = {ident: tr for ident, tr in self.tracks.items()
+                         if tr.xcp_active or (0.0 <= tr.xcp_hold_age < XCP_ANCHOR_HOLD_S and tr.vLead <= cam_floor)}
     output = [
       get_lead(
         self.v_ego,
         self.ready,
-        self.tracks,
+        lead_candidates,
         leads[index],
         model_v_ego,
         self.starpilot_toggles,

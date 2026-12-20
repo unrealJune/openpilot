@@ -1627,7 +1627,9 @@ def test_t1_low_side_gate_accepts_5_lower_inside_70_m_only(monkeypatch):
   assert paired(60.0, 6.0, -6.0) == (True, -6.0)     # same in the far window (stock limit there is 2 m/s)
   assert paired(80.0, 1.0, -6.0) == (False, -1.0)    # 80 m: stock gate, rejected
   assert paired(60.0, 1.0, -8.0) == (False, -1.0)    # 7 m/s lower at 60 m: rejected
-  assert paired(60.0, 1.0, 4.0) == (False, -1.0)     # 5 m/s HIGHER: the high side is unchanged
+  monkeypatch.setattr(radar_mod, "XCP_HIGH_SIDE_NEWBORN", False)
+  assert paired(60.0, 1.0, 4.0) == (False, -1.0)     # 5 m/s HIGHER: the high side is unchanged (T1d off; T1d has its own tests)
+  monkeypatch.setattr(radar_mod, "XCP_HIGH_SIDE_NEWBORN", True)
   assert paired(60.0, 1.0, -6.0, tweaks=False) == (False, -1.0)  # switched off: the stock 3 m/s gate
 
 
@@ -1648,8 +1650,74 @@ def test_t1b_model_witnessed_low_side_gate_accepts_up_to_10_lower_only_with_mode
   assert q(model=((58.0, -1.5),)) is False              # model lead does not read more closing than the camera
   assert q(model=((58.0, -3.0),)) is False              # XCP reads 5.5 more closing than the model: contradicts it
   assert q(vx=-11.5, model=((58.0, -11.0),)) is False   # 10.5 m/s below the list point: past the new limit
-  assert q(d=75.0, x=76.0, model=((73.0, -8.0),)) is False  # outside 70 m: stock gate
+  assert q(d=75.0, x=76.0, model=None) is False         # outside 70 m with no model witness: stock gate
+  assert q(d=75.0, x=76.0, vx=-5.5, model=None) is False  # ... the unwitnessed 6 m/s T1 allowance still ends at 70 m
+  assert q(d=75.0, x=76.0, model=((73.0, -8.0),)) is True   # T1c: outside 70 m the model-witnessed allowance applies
+  assert q(d=75.0, x=76.0, model=((73.0, -3.0),)) is False  # ... and still needs the model lead to agree with XCP
+  monkeypatch.setattr(radar_mod, "XCP_LOW_SIDE_MODEL_FAR", False)
+  assert q(d=75.0, x=76.0, model=((73.0, -8.0),)) is False  # T1c off: outside 70 m the stock gate
+  monkeypatch.setattr(radar_mod, "XCP_LOW_SIDE_MODEL_FAR", True)
   assert q(vx=-5.5, model=None) is True                 # inside the old T1 limit nothing changed
+
+
+def test_t1c_far_newborn_closing_lead_pairs_with_model_witness(monkeypatch):
+  # drive 0000001b t=723.4 s: list point newborn at 92.7 m reading -6.0, XCP 93.0 m reading -12.3, model lead ~100 m reading -10.3
+  monkeypatch.setattr(radar_mod, "XCP_LEAD_TWEAKS", True)
+  t0 = 762_000_000_000
+  pt = _make_point(42, 92.7, 0.2, -6.0, measured=True)
+  tgt = _target(op=None, x=93.0, y=0.4, vx=-12.29, kin_upd=t0, kin_chg=t0)
+  assert _qual(tgt, pt, model_leads=[(100.0, -10.3)])[0] is True
+  assert _qual(tgt, pt, model_leads=None)[0] is False
+  monkeypatch.setattr(radar_mod, "XCP_LOW_SIDE_MODEL_FAR", False)
+  assert _qual(tgt, pt, model_leads=[(100.0, -10.3)])[0] is False
+
+
+def test_t1d_newborn_list_point_reading_more_closing_pairs_unless_urgent(monkeypatch):
+  monkeypatch.setattr(radar_mod, "XCP_LEAD_TWEAKS", True)
+  t0 = 763_000_000_000
+
+  def q(d=62.9, v_list=-7.0, x=60.6, vx=-2.5, newborn=True):
+    pt = _make_point(40, d, 0.1, v_list, measured=True)
+    tgt = _target(op=None, x=x, y=0.1, vx=vx, kin_upd=t0, kin_chg=t0)
+    return _qual(tgt, pt, newborn=newborn)[0]
+
+  assert q() is True                          # drive 0000001b t=446 s: newborn list point -7.0, XCP -2.5 at the same place
+  assert q(newborn=False) is False            # a settled list point: the stock 3 m/s gate
+  assert q(v_list=-9.0) is False              # 6.5 m/s apart: past the T1d limit
+  assert q(d=25.0, x=24.0) is False           # list point inside 30 m: urgent, the more closing reading wins
+  assert q(d=40.0, x=39.0, v_list=-10.5, vx=-5.0) is False  # list TTC 3.8 s: urgent
+  assert q(d=62.9, x=75.0) is False           # not the same place (12 m apart): no pairing
+  monkeypatch.setattr(radar_mod, "XCP_HIGH_SIDE_NEWBORN", False)
+  assert q() is False
+
+
+def test_t1d_end_to_end_newborn_window(monkeypatch):
+  monkeypatch.setattr(radar_mod, "XCP_LEAD_TWEAKS", True)
+  t0 = 764_000_000_000
+  pol = BoschALeadPolicy(xcp_assist=True, xcp_path=None)
+  rad = _dummy_radar()
+  step = int(radar_mod.DT_MDL * 1e9)
+  n_window = int(radar_mod.XCP_HIGH_SIDE_NEWBORN_S / radar_mod.DT_MDL)
+  # the list point keeps reading -7 while XCP reads -2.5: paired while newborn, the stock gate after
+  tr = _tw_cycle(pol, rad, t0, 1, 62.0, -7.0, 60.5, -2.5)
+  assert tr.xcp_active and abs(tr.vRel - (-2.5)) < 1e-6
+  for i in range(2, n_window + 20):
+    tr = _tw_cycle(pol, rad, t0 + (i - 1) * step, i, 62.0, -7.0, 60.5, -2.5)
+    if i <= n_window - 2:
+      assert tr.xcp_active, i
+  assert not tr.xcp_active
+
+
+def test_snapshot_drops_an_emptied_slot():
+  # drive 0000001b t=1238.5 s: the stopped lead's slot read range/speed/accel all zero for one poll while still "measured"
+  def row(d, v, a):
+    return SimpleNamespace(stage="measured", ghost=False, latUpdatedNs=1, opTrackId=47, slot=9, radarTrackId=2273, age=80, flags=0xE0D0,
+                           dRelM=d, yRelM=0.2, vRelMps=v, axMps2=a, kinAgeMs=6.0, kinUpdatedNs=1, kinChangedNs=1, kinValueChanges=3,
+                           trustAccel=True)
+  snap = radar_mod._snapshot_from_xcp_radar_msg(SimpleNamespace(targets=[row(0.0, 0.0, 0.0)]), 1)
+  assert snap["targets"] == [] and snap["tracks_by_op_id"] == {}
+  snap = radar_mod._snapshot_from_xcp_radar_msg(SimpleNamespace(targets=[row(4.3, -0.1, 0.26)]), 1)
+  assert len(snap["targets"]) == 1 and "47" in snap["tracks_by_op_id"]
 
 
 def test_t1b_end_to_end_pairs_with_model_lead_and_not_without(monkeypatch):
@@ -1722,3 +1790,79 @@ def test_r2_far_cluster_speed_reference_is_the_tracks_last_xcp_speed():
   ok_prev, cost_prev = _qual(tgt, pt, prev_v=0.8)
   assert ok_cam and ok_prev
   assert cost_prev < cost_cam  # paired by the R2 far cluster (zero range score), not by the fallback
+
+
+# --- anchor-only leads (HondaXcpAnchorOnly) ---
+
+def _anchor_run(monkeypatch, steps, *, anchor=True, cam_v=18.0, bank_v=-7.0):
+  """steps: per 50 ms cycle the XCP vRel paired to bank track 22, or None for no XCP target. Camera lead at the track's range.
+  Returns the published leadOne per cycle. Ego 20 m/s; the bank track itself reads bank_v."""
+  monkeypatch.setattr(radar_mod, "XCP_LEAD_TWEAKS", True)
+  monkeypatch.setattr(radar_mod, "XCP_ANCHOR_ONLY", anchor)
+  t0 = 900_000_000_000
+  pol = BoschALeadPolicy(xcp_assist=True, xcp_path=None)
+  rad = _dummy_radar()
+  lead = SimpleNamespace(x=[61.5], y=[0.0], v=[cam_v], a=[0.0], xStd=[1.0], yStd=[1.0], vStd=[1.0], prob=0.95)
+  mv = SimpleNamespace(leadsV3=[lead, SimpleNamespace(x=[200.0], y=[0.0], v=[20.0], a=[0.0], xStd=[1.0], yStd=[1.0], vStd=[1.0], prob=0.0)],
+                       velocity=SimpleNamespace(x=[20.0]))
+
+  class SM(dict):
+    def __init__(self, mono, frame):
+      super().__init__({"carState": SimpleNamespace(vEgo=20.0, aEgo=0.0, standstill=False), "modelV2": mv})
+      self.recv_frame = {"radarTracks": frame, "carState": frame, "modelV2": frame}
+      self.logMonoTime = {"radarTracks": mono, "modelV2": mono}
+
+  out = []
+  for i, vx in enumerate(steps):
+    ts = t0 + i * 50_000_000
+    rad.lead_prob_filters[0].x = 0.95
+    if vx is None:
+      pol.set_xcp_snapshot({"mono_ns": ts, "tracks_by_op_id": {}, "targets": []})
+    else:
+      pol.set_xcp_snapshot(_tw_snap(ts, 60.0, vx))
+    pol.update_tracks(SM(ts, i + 1), SimpleNamespace(points=[_make_point(22, 60.0, 0.1, bank_v, measured=True)]), rad)
+    out.append(pol.leads(SM(ts, i + 1), rad, 20.0)[0])
+  return out
+
+
+def test_anchor_only_is_off_by_default():
+  assert radar_mod.XCP_ANCHOR_ONLY is False
+  assert radar_mod.XCP_ANCHOR_HOLD_S == 1.0 and radar_mod.XCP_ANCHOR_HOLD_CAM_DV_MPS == 1.5
+
+
+def test_anchor_only_never_publishes_an_unpaired_bank_track(monkeypatch):
+  # the bank track reads -7 m/s closing, no XCP target at all (drive 0000001c, radar blocked by snow): the lead is the camera's
+  out = _anchor_run(monkeypatch, [None] * 30)
+  assert all(o["present"] and not o["radar"] for o in out)
+  assert abs(out[-1]["vRel"] - (-2.0)) < 1e-6       # the camera lead: 18 - 20
+  # the same input with the setting off publishes the bank track
+  off = _anchor_run(monkeypatch, [None] * 30, anchor=False)
+  assert off[-1]["radar"] and off[-1]["radarTrackId"] == 22
+
+
+def test_anchor_only_publishes_a_paired_track_with_the_radar_speed_and_no_bank_accel(monkeypatch):
+  out = _anchor_run(monkeypatch, [None] * 20 + [-2.5] * 20, bank_v=-4.0)
+  first = next(i for i, o in enumerate(out) if o["radar"])
+  assert first >= 20 and out[first]["radarTrackId"] == 22
+  assert abs(out[-1]["vRel"] - (-2.5)) < 0.05
+  # the bank track spent a second "settling"; none of that accel reaches the published lead on the hand-over
+  assert all(abs(o["aLeadK"]) < 0.3 for o in out[first:])
+
+
+def test_anchor_only_holds_through_a_short_pairing_gap_then_falls_back_to_the_camera(monkeypatch):
+  n_hold = int(radar_mod.XCP_ANCHOR_HOLD_S / radar_mod.DT_MDL)
+  out = _anchor_run(monkeypatch, [-2.5] * 20 + [None] * (n_hold + 20), cam_v=17.6, bank_v=-2.5)
+  gap = out[20:]
+  assert all(o["radar"] and abs(o["vRel"] - (-2.5)) < 0.05 and abs(o["aLeadK"]) < 1e-6 for o in gap[:n_hold - 2])   # held radar speed
+  assert not gap[-1]["radar"]                                    # after the hold: the camera lead
+  # the range through the hold is the last radar range moved by the held speed, not the bank track's
+  assert abs(gap[10]["dRel"] - (gap[0]["dRel"] - 2.5 * 10 * radar_mod.DT_MDL)) < 0.3
+
+
+def test_anchor_only_hold_ends_at_once_when_the_camera_reads_the_lead_slower(monkeypatch):
+  # the radar read 17.5 m/s, the camera reads 15 m/s (a lead that braked as the pairing dropped): the 1 s hold is cut to
+  # a couple of cycles, and nothing published in it is faster than the camera allows
+  out = _anchor_run(monkeypatch, [-2.5] * 20 + [None] * 10, cam_v=15.0, bank_v=-2.5)
+  assert out[19]["radar"]
+  assert all(not o["radar"] for o in out[23:])
+  assert all(o["vLead"] <= 15.0 + radar_mod.XCP_ANCHOR_HOLD_CAM_DV_MPS for o in out[20:])

@@ -63,10 +63,15 @@ def test_find_routes_orders_segments_numerically_and_groups_by_route(tmp_path):
 @pytest.mark.parametrize('config', list(replay_radard.CONFIGS))
 def test_every_configuration_replays_and_finds_the_radar_lead(tmp_path, config, monkeypatch):
   monkeypatch.setattr(lead_policy, 'XCP_LEAD_POLICY', False)
+  monkeypatch.setattr(lead_policy, 'XCP_ANCHOR_ONLY', False)  # honda_radard arms both; restored after the test
   _write_segment(tmp_path / 'r--0', 40)
   rows = replay_radard.replay_route(replay_radard.find_routes([str(tmp_path)])['r'], config)
   assert len(rows) == 40
   last = rows[-1]
+  if config == 'policy_xcp_anchor':
+    # the segment has no XCP targets: anchor only never publishes the unpaired bank track, the lead is the camera's
+    assert last['lead']['present'] and not last['lead']['radar']
+    return
   assert last['lead']['present'] and last['lead']['radar'] and last['lead']['tid'] == 7
   assert last['lead']['d'] == pytest.approx(30.0, abs=0.5)
   assert last['logged'] == {**last['logged'], 'present': True, 'radar': True, 'tid': 7}

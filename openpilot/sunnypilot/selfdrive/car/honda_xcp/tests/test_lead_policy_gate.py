@@ -83,3 +83,12 @@ def test_every_setting_is_a_listed_param_and_off_by_default():
   keys_h = (Path(__file__).resolve().parents[5] / 'common' / 'params_keys.h').read_text()
   for key in (gate.TRACKS_KEY, gate.KEY, gate.REFINE_KEY, gate.LEAD_POLICY_KEY, gate.XCP_LEAD_RULES_KEY):
     assert '{"' + key + '", {PERSISTENT | BACKUP, BOOL, "0"}}' in keys_h, key
+
+
+def test_anchor_only_gate_needs_the_xcp_lead_rules():
+  cp = _cp()
+  everything = ("HondaBoschLeadPolicy", "HondaXcpRadar", "HondaXcpRadarRefine", "HondaXcpLeadRules", "HondaXcpAnchorOnly")
+  assert gate.xcp_anchor_only_enabled(_P(*everything), cp, TRACKS) is True
+  for missing in everything:
+    assert gate.xcp_anchor_only_enabled(_P(*(k for k in everything if k != missing)), cp, TRACKS) is False, missing
+  assert gate.xcp_anchor_only_enabled(_P(*everything), cp, NO_TRACKS) is False

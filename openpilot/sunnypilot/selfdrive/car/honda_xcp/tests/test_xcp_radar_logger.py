@@ -2754,3 +2754,23 @@ def test_aeb_probe_turns_itself_off_when_the_radar_refuses_the_address(monkeypat
   ap = rows[-1]["aeb_probe"]
   assert ap["last_err"] == "fe22" and ap["last_err_addr"] == "0x4003e7e4"
   assert ap["aeb_status"] is None
+
+
+def test_emptied_slot_is_not_published_as_a_target():
+  # Drive 0000001b t=1238.5 s: the radar emptied the stopped lead's slot. Its kinematics read all zero for one poll while the
+  # lateral and flags reads (polled separately) still held the old target, so it went out as a "measured" target at 0 m.
+  logger = XcpRadarLogger(_tgv_cp())
+  t0 = 2_000_000_000
+  base = {"Y_raw": int(round(0.2 * 128)), "Vy_raw": 0, "age": 80, "flags": 0xE0D0, "subflags": 0, "qual": 128, "cls_conf": 128,
+          "kin_updated_ns": t0 - 6_000_000, "lat_updated_ns": t0 - 60_000_000, "age_updated_ns": t0 - 60_000_000,
+          "flags_updated_ns": t0 - 60_000_000, "updated_ns": t0 - 6_000_000, "last_rtt_ns": 10_000_000}
+  logger.slot_cache[9].update({**base, "X_raw": 0, "Vx_raw": 0, "Ax_raw": 0, "radar_track_id": 2273})
+  logger.active_slots[9] = logger.slot_cache[9]
+  logger.slot_cache[20].update({**base, "X_raw": int(round(7.8 * 128)), "Vx_raw": int(round(0.56 * 256)), "Ax_raw": 0, "radar_track_id": 2287})
+  logger.active_slots[20] = logger.slot_cache[20]
+  # a target exactly abeam with speed and accel zero but a nonzero range is still a target
+  logger.slot_cache[21].update({**base, "X_raw": int(round(4.3 * 128)), "Vx_raw": 0, "Ax_raw": 0, "radar_track_id": 2288})
+  logger.active_slots[21] = logger.slot_cache[21]
+  with logger._lock:
+    _, _, targets, _ = logger._collect_targets_locked(t0)
+  assert sorted(t["slot"] for t in targets) == [20, 21]

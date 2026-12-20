@@ -54,6 +54,7 @@ CONFIGS: dict[str, tuple[str, ...]] = {
   'policy': (gate.LEAD_POLICY_KEY,),
   'policy_xcp': (gate.LEAD_POLICY_KEY, gate.KEY, gate.REFINE_KEY),
   'policy_xcp_rules': (gate.LEAD_POLICY_KEY, gate.KEY, gate.REFINE_KEY, gate.XCP_LEAD_RULES_KEY),
+  'policy_xcp_anchor': (gate.LEAD_POLICY_KEY, gate.KEY, gate.REFINE_KEY, gate.XCP_LEAD_RULES_KEY, gate.ANCHOR_ONLY_KEY),
 }
 INPUTS = ('modelV2', 'carState', 'radarTracks', 'hondaRadarPointStatus', 'xcpRadar')
 

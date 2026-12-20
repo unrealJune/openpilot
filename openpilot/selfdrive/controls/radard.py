@@ -309,10 +309,12 @@ def honda_radard(params, CP: structs.CarParams, CP_SP: structs.CarParamsSP) -> R
   if gate.lead_policy_enabled(params, CP, CP_SP):
     from openpilot.sunnypilot.selfdrive.car.honda_xcp import lead_policy
     lead_policy.arm_lead_policy(gate.xcp_lead_rules_enabled(params, CP, CP_SP))
+    lead_policy.arm_anchor_only(gate.xcp_anchor_only_enabled(params, CP, CP_SP))
     policy = lead_policy.BoschALeadPolicy(xcp_assist=refine, xcp_path=None)
     optional_services.append(radar_point_status.SERVICE)
     cloudlog.warning(f"radard: Honda Bosch-A lead policy on, xcp assist {'on' if refine else 'off'}, " +
-                     f"xcp lead rules {'on' if lead_policy.XCP_LEAD_POLICY else 'off'}")
+                     f"xcp lead rules {'on' if lead_policy.XCP_LEAD_POLICY else 'off'}, " +
+                     f"anchor only {'on' if lead_policy.XCP_ANCHOR_ONLY else 'off'}")
   elif refine:
     from openpilot.sunnypilot.selfdrive.car.honda_xcp.track_refiner import XcpTrackRefiner
     xcp_refiner = XcpTrackRefiner()

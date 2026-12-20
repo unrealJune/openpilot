@@ -17,6 +17,13 @@ Two more, for radard's lead selection (ported from Biscuit-Labs/openpilot):
 - HondaXcpLeadRules: the extra alpha XCP lead rules on top of the policy (xcp_lead_rules.py). Needs
   HondaBoschLeadPolicy and HondaXcpRadarRefine.
 
+One more for the lead selection, with no toggle in the UI:
+
+- HondaXcpAnchorOnly: the object bank track only says WHICH car is the lead. A bank track is published as the lead
+  only while an XCP target is paired to it (range and speed then come from XCP); an unpaired bank track is never
+  published, the camera lead is used instead, as on a car with no radar. Needs HondaXcpLeadRules.
+  Set it with: echo -n 1 > /data/params/d/HondaXcpAnchorOnly
+
 One debug setting, with no toggle in the UI:
 
 - HondaXcpAebProbe: xcpd also reads the radar's AEB and accel request state (the struct it packs 0x1DF from) and
@@ -42,6 +49,7 @@ KEY = "HondaXcpRadar"
 REFINE_KEY = "HondaXcpRadarRefine"
 LEAD_POLICY_KEY = "HondaBoschLeadPolicy"
 XCP_LEAD_RULES_KEY = "HondaXcpLeadRules"
+ANCHOR_ONLY_KEY = "HondaXcpAnchorOnly"
 AEB_PROBE_KEY = "HondaXcpAebProbe"
 RX_LISTEN_KEY = "HondaXcpRadarListen"
 
@@ -112,5 +120,13 @@ def xcp_lead_rules_enabled(params, CP, CP_SP) -> bool:
   try:
     return (lead_policy_enabled(params, CP, CP_SP) and refine_enabled(params, CP, CP_SP) and
             bool(params.get_bool(XCP_LEAD_RULES_KEY)))
+  except Exception:
+    return False
+
+
+def xcp_anchor_only_enabled(params, CP, CP_SP) -> bool:
+  """radard's gate for anchor-only leads: the XCP lead rules are on, and the setting."""
+  try:
+    return xcp_lead_rules_enabled(params, CP, CP_SP) and bool(params.get_bool(ANCHOR_ONLY_KEY))
   except Exception:
     return False
