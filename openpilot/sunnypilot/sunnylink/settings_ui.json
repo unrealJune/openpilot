@@ -1452,6 +1452,52 @@
                   "equals": true
                 }
               ]
+            },
+            {
+              "key": "RadarOverlay",
+              "widget": "option",
+              "title": "Radar Overlay",
+              "description": "Draw the radar's tracks on the driving screen. Matching also links the track used as the lead to the lead the vision model sees. Display only, it does not affect driving.",
+              "options": [
+                {
+                  "value": 0,
+                  "label": "Off"
+                },
+                {
+                  "value": 1,
+                  "label": "Points"
+                },
+                {
+                  "value": 2,
+                  "label": "Points & Matching"
+                }
+              ],
+              "visibility": [
+                {
+                  "type": "not",
+                  "condition": {
+                    "type": "capability",
+                    "field": "device_type",
+                    "equals": "mici"
+                  }
+                }
+              ]
+            },
+            {
+              "key": "RadarOverlayStatus",
+              "widget": "toggle",
+              "title": "Radar Overlay: Status Strip",
+              "description": "Show a one-line summary with the track count, the matched lead track and its distance from the vision lead. Requires the radar overlay.",
+              "visibility": [
+                {
+                  "type": "not",
+                  "condition": {
+                    "type": "capability",
+                    "field": "device_type",
+                    "equals": "mici"
+                  }
+                }
+              ]
             }
           ]
         },

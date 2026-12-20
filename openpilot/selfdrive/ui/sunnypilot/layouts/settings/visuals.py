@@ -121,8 +121,27 @@ class VisualsLayout(Widget):
       inline=False
     )
 
+    self._radar_overlay = multiple_button_item_sp(
+      title=lambda: tr("Radar Overlay"),
+      description=lambda: tr("Draw the radar's tracks on the driving screen. Matching also links the track used as " +
+                             "the lead to the lead the vision model sees. Display only, it does not affect driving."),
+      buttons=[lambda: tr("Off"), lambda: tr("Points"), lambda: tr("Points & Matching")],
+      param="RadarOverlay",
+      button_width=350,
+      inline=False
+    )
+    self._radar_overlay_status = toggle_item_sp(
+      title=lambda: tr("Radar Overlay: Status Strip"),
+      description=tr("Show a one-line summary with the track count, the matched lead track and its distance " +
+                     "from the vision lead. Requires the radar overlay."),
+      param="RadarOverlayStatus",
+      initial_state=ui_state.params.get_bool("RadarOverlayStatus"),
+    )
+
     items = list(self._toggles.values()) + [
       self._chevron_info,
+      self._radar_overlay,
+      self._radar_overlay_status,
       self._dev_ui_info,
     ]
     return items
@@ -134,6 +153,11 @@ class VisualsLayout(Widget):
       self._toggles[param].action_item.set_state(self._params.get_bool(param))
 
     self._dev_ui_info.action_item.set_selected_button(ui_state.params.get("DevUIInfo", return_default=True))
+
+    radar_overlay = ui_state.params.get("RadarOverlay", return_default=True)
+    self._radar_overlay.action_item.set_selected_button(radar_overlay)
+    self._radar_overlay_status.action_item.set_state(self._params.get_bool("RadarOverlayStatus"))
+    self._radar_overlay_status.action_item.set_enabled(radar_overlay != 0)
 
     if ui_state.has_longitudinal_control:
       self._chevron_info.set_description(tr(CHEVRON_INFO_DESCRIPTION["enabled"]))
